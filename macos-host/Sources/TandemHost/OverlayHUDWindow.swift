@@ -54,11 +54,27 @@ final class OverlayHUDWindowController: @unchecked Sendable {
             }
         }
 
-        cleanupTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in
+        cleanupTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             Task { @MainActor in
+                self?.syncHUDPanelToActiveDisplay()
                 AppState.shared.clearExpiredOverlays()
-                self.syncConsoleVisibility()
+                self?.syncConsoleVisibility()
             }
+        }
+        syncHUDPanelToActiveDisplay()
+    }
+
+    @MainActor
+    private func syncHUDPanelToActiveDisplay() {
+        let dispID = DisplayGeometry.lastCapturedOrActiveDisplayID()
+        let qBounds = DisplayGeometry.quartzBounds(for: dispID)
+        if AppState.shared.hudDisplayQuartzOrigin != qBounds.origin {
+            AppState.shared.hudDisplayQuartzOrigin = qBounds.origin
+        }
+        if let scr = DisplayGeometry.nsScreen(for: dispID),
+           let hudPanel = self.panel,
+           hudPanel.frame != scr.frame {
+            hudPanel.setFrame(scr.frame, display: true)
         }
     }
 
@@ -102,21 +118,22 @@ final class OverlayHUDWindowController: @unchecked Sendable {
 
     @MainActor
     private func defaultBeaconRect(for layout: HUDDockLayout) -> CGRect {
-        let screen = NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1920, height: 1055)
+        let dispID = DisplayGeometry.lastCapturedOrActiveDisplayID()
+        let screen = DisplayGeometry.nsScreen(for: dispID)?.visibleFrame ?? NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1920, height: 1055)
         switch layout {
         case .topBar:
-            // Exact 780pt wide 2-row Top Command Bar (unchanged size!), centered cleanly near top of screen
-            let w: CGFloat = 796
+            // Keeps 796pt 2-row Top Command Bar on standard/large displays & clamps gracefully on tiny <820pt screens!
+            let w: CGFloat = min(796, max(420, screen.width - 20))
             let h: CGFloat = 88
             return CGRect(x: screen.midX - w * 0.5, y: screen.maxY - h - 6, width: w, height: h)
         case .leftColumn:
             let w: CGFloat = 276
-            let h: CGFloat = 330
-            return CGRect(x: screen.minX + 10, y: screen.midY - h * 0.5 + 110, width: w, height: h)
+            let h: CGFloat = min(330, max(220, screen.height - 40))
+            return CGRect(x: screen.minX + 10, y: screen.midY - h * 0.5 + min(110, screen.height * 0.08), width: w, height: h)
         case .rightColumn:
             let w: CGFloat = 276
-            let h: CGFloat = 330
-            return CGRect(x: screen.maxX - w - 10, y: screen.midY - h * 0.5 + 110, width: w, height: h)
+            let h: CGFloat = min(330, max(220, screen.height - 40))
+            return CGRect(x: screen.maxX - w - 10, y: screen.midY - h * 0.5 + min(110, screen.height * 0.08), width: w, height: h)
         }
     }
 
@@ -224,6 +241,7 @@ struct OverlayHUDRootView: View {
                     TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
                         let t = timeline.date.timeIntervalSinceReferenceDate
                         Canvas { context, size in
+                            context.translateBy(x: -state.hudDisplayQuartzOrigin.x, y: -state.hudDisplayQuartzOrigin.y)
                             for ann in state.annotations {
                                 drawAnnotation(ann, now: timeline.date, phaseTime: t, in: &context, canvasSize: size)
                             }

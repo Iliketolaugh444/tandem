@@ -123,23 +123,15 @@ class WorkspaceContext:
     def effective_app(self, explicit_app: str = "") -> str:
         clean = explicit_app.strip()
         if clean and clean.lower() not in ("auto", "current", "active"):
-            canon = self.canonicalize_app_name(clean)
-            # If user is locked to Chrome and tool guessed a different browser without explicit switch, keep pinned browser!
-            if self.pinned_browser and self.is_browser_name(canon) and canon.lower() != self.pinned_browser.lower():
-                return self.pinned_browser
-            return canon
+            return self.canonicalize_app_name(clean)
         return self.pinned_app
 
     def effective_browser(self, explicit_browser: str = "") -> str:
-        if self.pinned_browser:
-            if explicit_browser.strip() and explicit_browser.strip().lower() != "auto":
-                canon = self.canonicalize_app_name(explicit_browser)
-                if canon.lower() == self.pinned_browser.lower():
-                    return self.pinned_browser
-            return self.pinned_browser
         clean = explicit_browser.strip()
         if clean and clean.lower() != "auto":
             return self.canonicalize_app_name(clean)
+        if self.pinned_browser:
+            return self.pinned_browser
         if self.pinned_app and self.is_browser_name(self.pinned_app):
             return self.pinned_app
         return ""
@@ -150,8 +142,10 @@ class WorkspaceContext:
         try:
             status_res = await self.bridge.call("get_status")
             win_res = await self.bridge.call("list_windows", {"app_name": self.pinned_app})
-            sw = max(1.0, float(status_res.get("screen_width") or 2560))
-            sh = max(1.0, float(status_res.get("screen_height") or 1440))
+            sx = float(status_res.get("screen_x") or 0.0)
+            sy = float(status_res.get("screen_y") or 0.0)
+            sw = max(1.0, float(status_res.get("screen_width") or 1920.0))
+            sh = max(1.0, float(status_res.get("screen_height") or 1080.0))
             wins = [
                 w for w in (win_res.get("windows") or [])
                 if not w.get("minimized")
@@ -162,10 +156,10 @@ class WorkspaceContext:
                 wins = [w for w in (win_res.get("windows") or []) if not w.get("minimized")]
             if wins:
                 w0 = wins[0]
-                min_x = (float(w0["x"]) / sw) * 1000.0
-                min_y = (float(w0["y"]) / sh) * 1000.0
-                max_x = ((float(w0["x"]) + float(w0["width"])) / sw) * 1000.0
-                max_y = ((float(w0["y"]) + float(w0["height"])) / sh) * 1000.0
+                min_x = ((float(w0["x"]) - sx) / sw) * 1000.0
+                min_y = ((float(w0["y"]) - sy) / sh) * 1000.0
+                max_x = ((float(w0["x"]) + float(w0["width"]) - sx) / sw) * 1000.0
+                max_y = ((float(w0["y"]) + float(w0["height"]) - sy) / sh) * 1000.0
                 self.win_min_x = max(0.0, min(990.0, min_x))
                 self.win_min_y = max(0.0, min(990.0, min_y))
                 self.win_max_x = max(self.win_min_x + 40.0, min(1000.0, max_x))

@@ -177,35 +177,44 @@ class BuiltinBrowserController:
             dom = await bridge.call("inspect_browser_dom", {"browser": "auto", "max_nodes": 5})
             resolved_app = str(dom.get("browser") or "Google Chrome")
 
-        # Navigate IN-PLACE inside the current active tab by default (`new_tab=False`) so we NEVER spam extra browser tabs!
+        # Navigate IN-PLACE inside the current active tab ONLY after verifying the target browser ACTUALLY holds frontmost focus!
+        # In 50/50 split-view (e.g. Grok Bot on left, Comet on right), NEVER fire Cmd+L / Cmd+V / Return unless `frontmost_app`
+        # is mathematically confirmed to be `resolved_app` — otherwise fall back to `/usr/bin/open -a <browser> <url>`,
+        # which routes 100% via LaunchServices and can NEVER leak a URL into another app's chat box!
         if not new_tab and resolved_app and resolved_app != "auto" and type(bridge).__name__ == "BridgeClient":
             win_check = await bridge.call(
                 "manage_window",
                 {"app_name": resolved_app, "action": "open_or_focus", "foreground": True},
             )
-            if int(win_check.get("visible_window_count") or 0) >= 1:
-                await asyncio.sleep(0.08)
+            status_now = await bridge.call("get_status")
+            front_now = str(status_now.get("frontmost_app") or "").strip().lower()
+            target_low = str(win_check.get("app_name") or resolved_app).strip().lower()
+            browser_is_truly_frontmost = bool(win_check.get("is_frontmost")) or (
+                front_now != "" and (front_now == target_low or target_low in front_now or front_now in target_low)
+            )
+            if int(win_check.get("visible_window_count") or 0) >= 1 and browser_is_truly_frontmost:
+                await asyncio.sleep(0.03)
                 await bridge.call("press_hotkey", {"chord": "cmd+l"})
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.04)
                 p_read = await asyncio.create_subprocess_exec("/usr/bin/pbpaste", stdout=asyncio.subprocess.PIPE)
                 old_clip, _ = await p_read.communicate()
                 try:
                     p_write = await asyncio.create_subprocess_exec("/usr/bin/pbcopy", stdin=asyncio.subprocess.PIPE)
                     await p_write.communicate(input=u.encode("utf-8"))
-                    await asyncio.sleep(0.03)
+                    await asyncio.sleep(0.02)
                     await bridge.call("press_hotkey", {"chord": "cmd+v"})
-                    await asyncio.sleep(0.06)
+                    await asyncio.sleep(0.04)
                     await bridge.call("press_hotkey", {"chord": "return"})
                 finally:
                     p_rest = await asyncio.create_subprocess_exec("/usr/bin/pbcopy", stdin=asyncio.subprocess.PIPE)
                     await p_rest.communicate(input=old_clip)
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(0.12)
                 return {"success": True, "opened_url": u, "browser": resolved_app, "navigated_in_current_tab": True}
 
         cmd = ["/usr/bin/open", "-a", resolved_app, u] if resolved_app and resolved_app != "auto" else ["/usr/bin/open", u]
         proc = await asyncio.create_subprocess_exec(*cmd)
         await proc.communicate()
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.10)
         if resolved_app and resolved_app != "auto":
             await bridge.call("manage_window", {"app_name": resolved_app, "action": "open_or_focus", "foreground": True})
         return {"success": proc.returncode == 0, "opened_url": u, "browser": resolved_app or "default", "navigated_in_current_tab": False}
@@ -292,19 +301,13 @@ class BuiltinBrowserController:
         if res.get("success"):
             return {**res, "via_mcp": "tandem-browser"}
 
-        # Smart Viewport Recovery (only on live BridgeClient):
-        # If user scrolled down an article/profile and asked to click a header button like 'Follow' (or footer 'Post your reply'),
-        # scroll once in the natural direction and re-scan the live DOM — and if still missing, return exact visible buttons
-        # so the model NEVER guesses blind coordinates or clicks a profile banner image!
+        # Smart Recovery (only on live BridgeClient):
+        # 1) First do a fast 150ms ZERO-SCROLL retry for async dropdown/popup menus (like YouTube 'Switch account') that just animated open!
+        # 2) NEVER scroll the page when looking for modal/dropdown/menu items (scrolling closes open dropdown menus & wastes 700ms!).
         if type(bridge).__name__ == "BridgeClient":
             low_t = target_text.strip().lower()
-            win_info = await bridge.call("harvest_content", {"app_name": app_arg, "max_blocks": 8})
-            wcx = float(win_info.get("window_center_norm_x") or 500.0)
-            wcy = float(win_info.get("window_center_norm_y") or 500.0)
-            dy = 580 if any(k in low_t for k in ("follow", "subscribe", "edit profile", "home", "explore", "trending")) else -480
-            await bridge.call("scroll", {"dx": 0, "dy": dy, "x": wcx, "y": wcy, "normalized": True})
-            await asyncio.sleep(0.32)
-            retry = await bridge.call(
+            await asyncio.sleep(0.15)
+            quick_retry = await bridge.call(
                 "click_by_text",
                 {
                     "target_text": target_text,
@@ -312,11 +315,39 @@ class BuiltinBrowserController:
                     "app_name": app_arg,
                     "role_filter": role_filter,
                     "hardware_click": True,
-                    "web_content_only": True,
+                    "web_content_only": False,
                 },
             )
-            if retry.get("success"):
-                return {**retry, "via_mcp": "tandem-browser", "recovered_via_scroll": True}
+            if quick_retry.get("success"):
+                return {**quick_retry, "via_mcp": "tandem-browser", "recovered_after_menu_mount": True}
+
+            is_popup_or_dialog_item = any(
+                k in low_t
+                for k in (
+                    "switch account", "sign out", "log out", "account", "settings",
+                    "no thanks", "not now", "dismiss", "close", "cancel", "allow", "accept",
+                )
+            )
+            if not is_popup_or_dialog_item:
+                win_info = await bridge.call("harvest_content", {"app_name": app_arg, "max_blocks": 8})
+                wcx = float(win_info.get("window_center_norm_x") or 500.0)
+                wcy = float(win_info.get("window_center_norm_y") or 500.0)
+                dy = 560 if any(k in low_t for k in ("follow", "subscribe", "edit profile", "home", "explore", "trending")) else -460
+                await bridge.call("scroll", {"dx": 0, "dy": dy, "x": wcx, "y": wcy, "normalized": True})
+                await asyncio.sleep(0.22)
+                retry = await bridge.call(
+                    "click_by_text",
+                    {
+                        "target_text": target_text,
+                        "near_text": near_text,
+                        "app_name": app_arg,
+                        "role_filter": role_filter,
+                        "hardware_click": True,
+                        "web_content_only": True,
+                    },
+                )
+                if retry.get("success"):
+                    return {**retry, "via_mcp": "tandem-browser", "recovered_via_scroll": True}
 
             dom_snap = await bridge.call("inspect_browser_dom", {"browser": app_arg, "max_nodes": 35})
             vis_labels = [

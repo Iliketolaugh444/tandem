@@ -279,7 +279,9 @@ final class LocalBridgeServer: @unchecked Sendable {
         switch method {
         case "ping", "get_status":
             return await MainActor.run {
-                let screen = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
+                let dispID = DisplayGeometry.lastCapturedOrActiveDisplayID()
+                let qFull = DisplayGeometry.quartzBounds(for: dispID)
+                let qVis = DisplayGeometry.quartzVisibleBounds(for: dispID)
                 return [
                     "feedback_mode": AppState.shared.feedbackMode.rawValue,
                     "control_mode": AppState.shared.controlMode.rawValue,
@@ -296,8 +298,14 @@ final class LocalBridgeServer: @unchecked Sendable {
                     "frames_skipped": AppState.shared.framesSkippedByDiff,
                     "tokens_saved": AppState.shared.estimatedTokensSaved,
                     "frontmost_app": NSWorkspace.shared.frontmostApplication?.localizedName ?? "Finder",
-                    "screen_width": Int(screen.width),
-                    "screen_height": Int(screen.height)
+                    "screen_x": Int(qFull.minX),
+                    "screen_y": Int(qFull.minY),
+                    "screen_width": Int(qFull.width),
+                    "screen_height": Int(qFull.height),
+                    "visible_x": Int(qVis.minX),
+                    "visible_y": Int(qVis.minY),
+                    "visible_width": Int(qVis.width),
+                    "visible_height": Int(qVis.height)
                 ]
             }
 
@@ -331,9 +339,7 @@ final class LocalBridgeServer: @unchecked Sendable {
             let h = params["height"] as? Double ?? 300
             let normalized = params["normalized"] as? Bool ?? false
             let pt = InputDriver.shared.denormalizePoint(x: x, y: y, normalized: normalized)
-            let sizePt = normalized
-                ? InputDriver.shared.denormalizePoint(x: w, y: h, normalized: true)
-                : CGPoint(x: w, y: h)
+            let sizePt = InputDriver.shared.denormalizeSize(width: w, height: h, normalized: normalized)
             let res = await ScreenCaptureEngine.shared.captureRetinaCrop(
                 x: Double(pt.x), y: Double(pt.y), width: Double(sizePt.x), height: Double(sizePt.y)
             )
@@ -432,13 +438,15 @@ final class LocalBridgeServer: @unchecked Sendable {
             let roleFilter = params["role_filter"] as? String ?? ""
             let hwClick = params["hardware_click"] as? Bool ?? true
             let webOnly = params["web_content_only"] as? Bool ?? false
+            let allowCross = params["allow_cross_app"] as? Bool ?? false
             let res = AccessibilityMapper.shared.findAndClickByText(
                 targetText: targetText,
                 nearText: nearText,
                 appName: appName,
                 roleFilter: roleFilter,
                 useHardwareClick: hwClick,
-                webContentOnly: webOnly
+                webContentOnly: webOnly,
+                allowCrossAppFallback: allowCross
             )
             let logMsg = (res["message"] as? String) ?? (res["error"] as? String) ?? "click_by_text '\(targetText)'"
             await MainActor.run { AppState.shared.log(.reflex, logMsg) }
@@ -644,9 +652,7 @@ final class LocalBridgeServer: @unchecked Sendable {
             let rawW = params["width"] as? Double ?? 160
             let rawH = params["height"] as? Double ?? 56
             let pt = InputDriver.shared.denormalizePoint(x: rawX, y: rawY, normalized: normalized)
-            let sizePt = normalized
-                ? InputDriver.shared.denormalizePoint(x: rawW, y: rawH, normalized: true)
-                : CGPoint(x: rawW, y: rawH)
+            let sizePt = InputDriver.shared.denormalizeSize(width: rawW, height: rawH, normalized: normalized)
 
             let toPt: CGPoint? = {
                 if let tx = params["to_x"] as? Double, let ty = params["to_y"] as? Double {

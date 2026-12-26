@@ -54,86 +54,95 @@ final class AccessibilityMapper: @unchecked Sendable {
         let pid = app.processIdentifier
         let resolvedAppName = app.localizedName ?? "App(\(pid))"
 
-        let screenFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
-        let screenW = max(1.0, Double(screenFrame.width))
-        let screenH = max(1.0, Double(screenFrame.height))
+        let dispID = DisplayGeometry.activeTargetDisplayID(forApp: app)
+        DisplayGeometry.recordCapturedDisplay(dispID)
+        let dispBounds = DisplayGeometry.quartzBounds(for: dispID)
+        let unionBounds = DisplayGeometry.allDisplaysUnionQuartzBounds()
 
         let appElement = AXUIElementCreateApplication(pid)
-        // Wake Chromium / Electron webpage DOM accessibility trees (Google Chrome, Comet, Brave, Arc, VS Code, etc.)!
+        // Wake Chromium / Electron webpage DOM accessibility trees (Google Chrome, Comet, Brave, Arc, VS Code, Antigravity, Grok Bot)!
         _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
-        var newHandles: [String: AXUIElement] = [:]
-        var nodes: [AXElementNode] = []
+        func runScanPass() -> ([AXElementNode], [String: AXUIElement]) {
+            var newHandles: [String: AXUIElement] = [:]
+            var nodes: [AXElementNode] = []
+            var counters: [String: Int] = ["B": 0, "T": 0, "M": 0, "L": 0, "C": 0, "E": 0]
+            var seenHashes: Set<CFHashCode> = []
+            var queue: [(AXUIElement, Int)] = deduplicatedApplicationRoots(appElement).map { ($0, 0) }
+            var visited = 0
+            let maxVisited = 12_000
+            let maxDepth = 40
 
-        var counters: [String: Int] = ["B": 0, "T": 0, "M": 0, "L": 0, "C": 0, "E": 0]
-        var queue: [(AXUIElement, Int)] = [(appElement, 0)]
-        var visited = 0
-        let maxVisited = 3500
-        let maxDepth = 18
+            while !queue.isEmpty && nodes.count < maxNodes && visited < maxVisited {
+                let (current, depth) = queue.removeFirst()
+                let h = CFHash(current)
+                if seenHashes.contains(h) { continue }
+                seenHashes.insert(h)
+                visited += 1
 
-        while !queue.isEmpty && nodes.count < maxNodes && visited < maxVisited {
-            let (current, depth) = queue.removeFirst()
-            visited += 1
+                let role = copyStringAttr(current, kAXRoleAttribute as String) ?? ""
+                let subrole = copyStringAttr(current, kAXSubroleAttribute as String) ?? ""
+                var title = copyStringAttr(current, kAXTitleAttribute as String)
+                    ?? copyStringAttr(current, kAXDescriptionAttribute as String)
+                    ?? copyStringAttr(current, kAXHelpAttribute as String)
+                    ?? copyStringAttr(current, kAXPlaceholderValueAttribute as String)
+                    ?? ""
+                if title.isEmpty && ["AXLink", "AXButton", "AXTab", "AXRadioButton", "AXMenuItem", "AXRow", "AXOutlineRow"].contains(role) {
+                    title = extractChildStaticText(current, maxDepth: 3)
+                }
+                let rawVal = copyStringAttr(current, kAXValueAttribute as String) ?? ""
+                let enabled = copyBoolAttr(current, kAXEnabledAttribute as String) ?? true
+                let focused = copyBoolAttr(current, kAXFocusedAttribute as String) ?? false
 
-            let role = copyStringAttr(current, kAXRoleAttribute as String) ?? ""
-            let subrole = copyStringAttr(current, kAXSubroleAttribute as String) ?? ""
-            var title = copyStringAttr(current, kAXTitleAttribute as String)
-                ?? copyStringAttr(current, kAXDescriptionAttribute as String)
-                ?? copyStringAttr(current, kAXHelpAttribute as String)
-                ?? copyStringAttr(current, kAXPlaceholderValueAttribute as String)
-                ?? ""
-            if title.isEmpty && (role == "AXLink" || role == "AXButton" || role == "AXTab" || role == "AXRadioButton") {
-                title = extractChildStaticText(current, maxDepth: 2)
-            }
-            let rawVal = copyStringAttr(current, kAXValueAttribute as String) ?? ""
-            let enabled = copyBoolAttr(current, kAXEnabledAttribute as String) ?? true
-            let focused = copyBoolAttr(current, kAXFocusedAttribute as String) ?? false
+                if let rect = copyFrame(current),
+                   rect.width >= 8, rect.height >= 8,
+                   unionBounds.intersects(rect),
+                   isActionableRole(role: role, subrole: subrole, title: title, value: rawVal) {
+                    let prefix = prefixForRole(role)
+                    let nextIdx = (counters[prefix] ?? 0) + 1
+                    counters[prefix] = nextIdx
+                    let elemId = "\(prefix)\(nextIdx)"
 
-            if let rect = copyFrame(current),
-               rect.width >= 8, rect.height >= 8,
-               Double(rect.maxX) > 0, Double(rect.maxY) > 0,
-               Double(rect.minX) < screenW, Double(rect.minY) < screenH,
-               isActionableRole(role: role, subrole: subrole, title: title, value: rawVal) {
-                let prefix = prefixForRole(role)
-                let nextIdx = (counters[prefix] ?? 0) + 1
-                counters[prefix] = nextIdx
-                let elemId = "\(prefix)\(nextIdx)"
+                    let center = CGPoint(x: rect.midX, y: rect.midY)
+                    let (normX, normY) = DisplayGeometry.normalize(point: center, in: dispBounds)
 
-                let centerX = Double(rect.midX)
-                let centerY = Double(rect.midY)
-                let normX = max(0, min(999, Int((centerX / screenW) * 1000.0)))
-                let normY = max(0, min(999, Int((centerY / screenH) * 1000.0)))
+                    let trimmedTitle = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+                    let trimmedVal = String(rawVal.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
 
-                let trimmedTitle = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
-                let trimmedVal = String(rawVal.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+                    let node = AXElementNode(
+                        id: elemId,
+                        role: role.replacingOccurrences(of: "AX", with: ""),
+                        title: trimmedTitle,
+                        value: trimmedVal,
+                        enabled: enabled,
+                        focused: focused,
+                        x: Double(rect.origin.x),
+                        y: Double(rect.origin.y),
+                        width: Double(rect.size.width),
+                        height: Double(rect.size.height),
+                        normX: normX,
+                        normY: normY,
+                        appName: resolvedAppName,
+                        pid: pid
+                    )
+                    nodes.append(node)
+                    newHandles[elemId] = current
+                }
 
-                let node = AXElementNode(
-                    id: elemId,
-                    role: role.replacingOccurrences(of: "AX", with: ""),
-                    title: trimmedTitle,
-                    value: trimmedVal,
-                    enabled: enabled,
-                    focused: focused,
-                    x: Double(rect.origin.x),
-                    y: Double(rect.origin.y),
-                    width: Double(rect.size.width),
-                    height: Double(rect.size.height),
-                    normX: normX,
-                    normY: normY,
-                    appName: resolvedAppName,
-                    pid: pid
-                )
-                nodes.append(node)
-                newHandles[elemId] = current
-            }
-
-            if depth < maxDepth {
-                let children = copyChildren(current)
-                for child in children {
-                    queue.append((child, depth + 1))
+                if depth < maxDepth {
+                    for child in copyPureChildren(current) {
+                        queue.append((child, depth + 1))
+                    }
                 }
             }
+            return (nodes, newHandles)
+        }
+
+        var (nodes, newHandles) = runScanPass()
+        if nodes.count < 6 {
+            usleep(95_000)
+            (nodes, newHandles) = runScanPass()
         }
 
         lock.lock()
@@ -366,13 +375,15 @@ final class AccessibilityMapper: @unchecked Sendable {
     /// Captures the exact element under the user's physical mouse cursor, currently highlighted/selected text
     /// in the active window, frontmost window metadata, and full 5-state running apps summary!
     func inspectSkyshotContext() -> [String: Any] {
-        let screen = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let primaryH = CGDisplayBounds(CGMainDisplayID()).height
         let mouseAppKit = NSEvent.mouseLocation
-        // Convert AppKit bottom-left Y to Quartz/AX top-left Y
-        let mouseX = Double(mouseAppKit.x)
-        let mouseY = Double(screen.height - mouseAppKit.y)
-        let normX = max(0, min(999, Int((mouseX / max(1.0, Double(screen.width))) * 1000.0)))
-        let normY = max(0, min(999, Int((mouseY / max(1.0, Double(screen.height))) * 1000.0)))
+        let qPt = CGEvent(source: nil)?.location ?? CGPoint(x: mouseAppKit.x, y: primaryH - mouseAppKit.y)
+        let dispID = DisplayGeometry.displayID(containing: qPt)
+        DisplayGeometry.recordCapturedDisplay(dispID)
+        let dispBounds = DisplayGeometry.quartzBounds(for: dispID)
+        let mouseX = Double(qPt.x)
+        let mouseY = Double(qPt.y)
+        let (normX, normY) = DisplayGeometry.normalize(point: qPt, in: dispBounds)
 
         var hoveredInfo: [String: Any] = [:]
         var selectedText = ""
@@ -489,9 +500,10 @@ final class AccessibilityMapper: @unchecked Sendable {
 
         let pid = app.processIdentifier
         let realBrowser = app.localizedName ?? "Browser"
-        let screenFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
-        let screenW = max(1.0, Double(screenFrame.width))
-        let screenH = max(1.0, Double(screenFrame.height))
+        let dispID = DisplayGeometry.activeTargetDisplayID(forApp: app)
+        let dispBounds = DisplayGeometry.quartzBounds(for: dispID)
+        let unionBounds = DisplayGeometry.allDisplaysUnionQuartzBounds()
+        let winBounds = primaryContentWindowBounds(for: app, fallbackScreen: dispBounds)
 
         let appEl = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
@@ -526,13 +538,15 @@ final class AccessibilityMapper: @unchecked Sendable {
                 ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let val = (copyStringAttr(cur, kAXValueAttribute as String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
-            if (role == "AXRadioButton" || role == "AXTab"), !title.isEmpty, let rect = copyFrame(cur), rect.minY < 140, rect.width >= 24 {
+            if (role == "AXRadioButton" || role == "AXTab"), !title.isEmpty, let rect = copyFrame(cur),
+               (rect.minY - winBounds.minY) < 115, rect.width >= 20, unionBounds.intersects(rect) {
                 let selected = copyBoolAttr(cur, kAXValueAttribute as String) ?? copyBoolAttr(cur, kAXFocusedAttribute as String) ?? false
+                let (nx, ny) = DisplayGeometry.normalize(point: CGPoint(x: rect.midX, y: rect.midY), in: dispBounds)
                 tabs.append([
                     "title": String(title.prefix(90)),
                     "selected": selected,
-                    "norm_x": max(0, min(999, Int((Double(rect.midX) / screenW) * 1000.0))),
-                    "norm_y": max(0, min(999, Int((Double(rect.midY) / screenH) * 1000.0))),
+                    "norm_x": nx,
+                    "norm_y": ny,
                     "screen_x": Int(rect.midX),
                     "screen_y": Int(rect.midY)
                 ])
@@ -582,20 +596,20 @@ final class AccessibilityMapper: @unchecked Sendable {
             if isActionableRole(role: role, subrole: subrole, title: cleanTitle, value: cleanVal),
                let rect = copyFrame(cur),
                rect.width >= 8, rect.height >= 8,
-               Double(rect.maxX) > 0, Double(rect.maxY) > 0,
-               Double(rect.minX) < screenW, Double(rect.minY) < screenH {
+               unionBounds.intersects(rect) {
                 let combined = "\(cleanTitle) \(cleanVal)".lowercased()
                 if needle.isEmpty || combined.contains(needle) {
                     wIdx += 1
                     let wid = "W\(wIdx)"
                     newHandles[wid] = cur
+                    let (nx, ny) = DisplayGeometry.normalize(point: CGPoint(x: rect.midX, y: rect.midY), in: dispBounds)
                     domItems.append([
                         "id": wid,
                         "role": role.replacingOccurrences(of: "AX", with: ""),
                         "title": String(cleanTitle.prefix(100)),
                         "value": String(cleanVal.prefix(100)),
-                        "norm_x": max(0, min(999, Int((Double(rect.midX) / screenW) * 1000.0))),
-                        "norm_y": max(0, min(999, Int((Double(rect.midY) / screenH) * 1000.0))),
+                        "norm_x": nx,
+                        "norm_y": ny,
                         "screen_x": Int(rect.midX),
                         "screen_y": Int(rect.midY),
                         "width": Int(rect.width),
@@ -604,7 +618,7 @@ final class AccessibilityMapper: @unchecked Sendable {
                 }
             }
 
-            if depth < 28 {
+            if depth < 42 {
                 for ch in copyPureChildren(cur) {
                     domQueue.append((ch, depth + 1))
                 }
@@ -643,25 +657,34 @@ final class AccessibilityMapper: @unchecked Sendable {
         appName: String = "",
         roleFilter: String = "",
         useHardwareClick: Bool = true,
-        webContentOnly: Bool = false
+        webContentOnly: Bool = false,
+        allowCrossAppFallback: Bool = false
     ) -> [String: Any] {
         guard checkPermission(prompt: false) else {
             return ["success": false, "error": "Accessibility permission required for click_by_text."]
         }
-        let needle = targetText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Strip trailing '...' or '…' that LLMs sometimes include from visually truncated split-view titles!
+        var rawNeedle = targetText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while rawNeedle.hasSuffix("...") || rawNeedle.hasSuffix("…") {
+            if rawNeedle.hasSuffix("...") { rawNeedle.removeLast(3) }
+            else if rawNeedle.hasSuffix("…") { rawNeedle.removeLast(1) }
+            rawNeedle = rawNeedle.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let needle = rawNeedle
         guard !needle.isEmpty else {
             return ["success": false, "error": "target_text is required."]
         }
         let nearNeedle = nearText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let roleNeedle = roleFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        let targetApp: NSRunningApplication? = {
+        let primaryTargetApp: NSRunningApplication? = {
             let cleanApp = appName.trimmingCharacters(in: .whitespacesAndNewlines)
             if cleanApp.lowercased() == "browser" || cleanApp.lowercased() == "auto_browser" {
                 return resolveBrowserApp(preferred: "auto")
             }
             if !cleanApp.isEmpty && cleanApp.lowercased() != "auto" {
-                return WindowStateManager.shared.findRunningApp(named: cleanApp) ?? resolveBrowserApp(preferred: "auto")
+                return WindowStateManager.shared.findRunningApp(named: cleanApp)
+                    ?? (WindowStateManager.isBrowserQuery(cleanApp) ? resolveBrowserApp(preferred: "auto") : nil)
             }
             let front = NSWorkspace.shared.frontmostApplication
             if front?.bundleIdentifier == Bundle.main.bundleIdentifier {
@@ -672,337 +695,409 @@ final class AccessibilityMapper: @unchecked Sendable {
             return front
         }()
 
-        guard let app = targetApp else {
+        guard let initialApp = primaryTargetApp else {
             return ["success": false, "error": "Target application not running."]
         }
 
-        let screenFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
-        let screenW = max(1.0, Double(screenFrame.width))
-        let screenH = max(1.0, Double(screenFrame.height))
+        // Build ordered app search list: primary target app first; if `allowCrossAppFallback` is enabled (split-view mode
+        // where user has 2 apps side-by-side and didn't specify which app), also check other VISIBLE on-screen apps on miss!
+        var appsToSearch: [NSRunningApplication] = [initialApp]
+        if allowCrossAppFallback {
+            let desktopSnaps = WindowStateManager.shared.listAllDesktopApps()
+            for entry in desktopSnaps {
+                guard (entry["state"] as? String) == "VISIBLE",
+                      let pidInt = entry["pid"] as? Int else { continue }
+                let pid = pid_t(pidInt)
+                if pid == initialApp.processIdentifier { continue }
+                if let otherApp = NSRunningApplication(processIdentifier: pid),
+                   otherApp.bundleIdentifier != Bundle.main.bundleIdentifier {
+                    appsToSearch.append(otherApp)
+                }
+            }
+        }
 
-        let appEl = AXUIElementCreateApplication(app.processIdentifier)
-        _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-        _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let unionBounds = DisplayGeometry.allDisplaysUnionQuartzBounds()
+        var lastVisitedCount = 0
 
-        // Strictly constrain non-menubar hits to the target app's primary visible content window bounds
-        // so tiled 50/50 split-screen setups NEVER click elements outside the target app's pane or below the fold!
-        let winBounds = primaryContentWindowBounds(for: app, fallbackScreen: screenFrame)
-        let appLow = (app.localizedName ?? "").lowercased()
-        let isBrowserApp = ["google chrome", "safari", "comet", "microsoft edge", "brave browser", "arc", "firefox"].contains(appLow)
-        let enforceWebViewport = isBrowserApp && (webContentOnly || !["new tab", "reload", "back", "forward", "downloads"].contains(needle))
+        for (appIndex, app) in appsToSearch.enumerated() {
+            let isCrossFallbackApp = (appIndex > 0)
+            let appDispID = DisplayGeometry.activeTargetDisplayID(forApp: app)
+            let dispBounds = DisplayGeometry.quartzBounds(for: appDispID)
 
-        // When targeting webpage content inside a browser, locate `AXWebArea` roots + active URL (`x.com/<handle>`) first
-        // so we NEVER accidentally click Chrome's own top-bar `'Tab search'` (`y=50`) or browser tabs (`RadioButton` at `y=50`)!
-        var searchRoots: [AXUIElement] = deduplicatedApplicationRoots(appEl)
-        var activePageURL: String = ""
-        if isBrowserApp {
-            var webAreas: [AXUIElement] = []
-            var fq: [(AXUIElement, Int)] = searchRoots.map { ($0, 0) }
-            var fv = 0
-            while !fq.isEmpty && fv < 1800 {
-                let (cur, d) = fq.removeFirst()
-                fv += 1
-                let r = copyStringAttr(cur, kAXRoleAttribute as String) ?? ""
-                if r == "AXWebArea", let wf = copyFrame(cur), wf.intersects(winBounds) {
-                    webAreas.append(cur)
-                    if activePageURL.isEmpty, let u = copyURLAttr(cur), !u.isEmpty {
-                        activePageURL = u
+            let appEl = AXUIElementCreateApplication(app.processIdentifier)
+            _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+
+            let winBounds = primaryContentWindowBounds(for: app, fallbackScreen: dispBounds)
+            let appLow = (app.localizedName ?? "").lowercased()
+            let isBrowserApp = WindowStateManager.knownBrowserNamesLower.contains(appLow)
+            // Only enforce web-only viewport when target is a browser AND not looking for browser-level controls
+            let enforceWebViewport = isBrowserApp && !isCrossFallbackApp && (webContentOnly || !["new tab", "reload", "back", "forward", "downloads"].contains(needle))
+
+            struct Candidate {
+                let element: AXUIElement
+                let role: String
+                let label: String
+                let rect: CGRect
+                var baseScore: Double
+            }
+
+            func scanAppOnce() -> ([Candidate], [CGPoint], Int) {
+                let allRoots: [AXUIElement] = deduplicatedApplicationRoots(appEl)
+                var searchRoots: [AXUIElement] = allRoots
+                var activePageURL: String = ""
+                var webAreaUnion: CGRect = .null
+
+                if isBrowserApp {
+                    var webAreas: [AXUIElement] = []
+                    var fq: [(AXUIElement, Int)] = allRoots.map { ($0, 0) }
+                    var fv = 0
+                    while !fq.isEmpty && fv < 2200 {
+                        let (cur, d) = fq.removeFirst()
+                        fv += 1
+                        let r = copyStringAttr(cur, kAXRoleAttribute as String) ?? ""
+                        if r == "AXWebArea", let wf = copyFrame(cur), wf.intersects(winBounds) {
+                            webAreas.append(cur)
+                            webAreaUnion = webAreaUnion.isNull ? wf : webAreaUnion.union(wf)
+                            if activePageURL.isEmpty, let u = copyURLAttr(cur), !u.isEmpty {
+                                activePageURL = u
+                            }
+                            continue
+                        }
+                        if (r == "AXTextField" || r == "AXComboBox") && activePageURL.isEmpty {
+                            let v = (copyStringAttr(cur, kAXValueAttribute as String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            if v.hasPrefix("http") || v.contains(".com") || v.contains("x.com") || v.contains("youtube.com") {
+                                activePageURL = v
+                            }
+                        }
+                        if d < 11 {
+                            for ch in copyPureChildren(cur) { fq.append((ch, d + 1)) }
+                        }
                     }
-                    continue
-                }
-                if (r == "AXTextField" || r == "AXComboBox") && activePageURL.isEmpty {
-                    let v = (copyStringAttr(cur, kAXValueAttribute as String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if v.hasPrefix("http") || v.contains(".com") || v.contains("x.com") { activePageURL = v }
-                }
-                if d < 10 {
-                    for ch in copyPureChildren(cur) { fq.append((ch, d + 1)) }
-                }
-            }
-            if enforceWebViewport && !webAreas.isEmpty {
-                searchRoots = webAreas
-            }
-        }
-
-        // Extract current profile handle from URL (e.g. `https://x.com/alex_dev` -> `alex_dev`) to auto-disambiguate
-        // primary profile `'Follow @alex_dev'` from right-sidebar `'Who to follow'` buttons even when `nearText` is omitted!
-        let urlHandleAnchor: String = {
-            let lowU = activePageURL.lowercased()
-            guard let range = lowU.range(of: #"(?:x|twitter)\.com/([a-z0-9_]{2,24})(?:[/?#]|$)"#, options: .regularExpression) else {
-                return ""
-            }
-            let matched = String(lowU[range])
-            let slug = matched.components(separatedBy: "/").last?.trimmingCharacters(in: CharacterSet(charactersIn: "/?#")) ?? ""
-            if ["home", "explore", "notifications", "messages", "search", "settings", "i"].contains(slug) { return "" }
-            return slug
-        }()
-
-        let webViewportRect = CGRect(
-            x: winBounds.minX + 4.0,
-            y: winBounds.minY + (enforceWebViewport ? 82.0 : 0.0),
-            width: max(60.0, winBounds.width - 8.0),
-            height: max(80.0, winBounds.height - (enforceWebViewport ? 106.0 : 4.0))
-        )
-
-        struct Candidate {
-            let element: AXUIElement
-            let role: String
-            let label: String
-            let rect: CGRect
-            var baseScore: Double
-        }
-
-        var candidates: [Candidate] = []
-        var textFallbackCandidates: [Candidate] = []
-        var fuzzyPool: [Candidate] = []
-        var anchorCenters: [CGPoint] = []
-        let collapsedNeedle = Self.collapsedAlphaNum(needle)
-
-        var seenHashes: Set<CFHashCode> = []
-        var queue: [(AXUIElement, Int)] = searchRoots.map { ($0, 0) }
-        var visited = 0
-        let maxVisited = 25_000
-
-        while !queue.isEmpty && visited < maxVisited {
-            let (cur, depth) = queue.removeFirst()
-            let h = CFHash(cur)
-            if seenHashes.contains(h) { continue }
-            seenHashes.insert(h)
-            visited += 1
-
-            let role = copyStringAttr(cur, kAXRoleAttribute as String) ?? ""
-            let subrole = copyStringAttr(cur, kAXSubroleAttribute as String) ?? ""
-            var title = copyStringAttr(cur, kAXTitleAttribute as String)
-                ?? copyStringAttr(cur, kAXDescriptionAttribute as String)
-                ?? copyStringAttr(cur, kAXHelpAttribute as String)
-                ?? copyStringAttr(cur, kAXPlaceholderValueAttribute as String)
-                ?? ""
-            let placeholder = (copyStringAttr(cur, kAXPlaceholderValueAttribute as String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if title.isEmpty && (role == "AXButton" || role == "AXLink" || role == "AXTab" || role == "AXRadioButton" || role == "AXGroup") {
-                if role != "AXGroup" || subrole.contains("Button") {
-                    title = extractChildStaticText(cur, maxDepth: 3)
-                }
-            }
-            let val = copyStringAttr(cur, kAXValueAttribute as String) ?? ""
-            let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanVal = val.trimmingCharacters(in: .whitespacesAndNewlines)
-            let combined = [cleanTitle, placeholder, cleanVal]
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let low = combined.lowercased()
-
-            let isMenuNode = !enforceWebViewport && (role == "AXMenuBarItem" || role == "AXMenuItem")
-            let allowedRect = enforceWebViewport ? webViewportRect : winBounds.insetBy(dx: -4, dy: -4)
-
-            if let rect = copyFrame(cur),
-               rect.width >= 6, rect.height >= 6,
-               Double(rect.maxX) > 0, Double(rect.maxY) > 0,
-               Double(rect.minX) < screenW, Double(rect.minY) < screenH,
-               (isMenuNode || allowedRect.contains(CGPoint(x: rect.midX, y: rect.midY))) {
-
-                if !nearNeedle.isEmpty && !low.isEmpty && low.contains(nearNeedle) {
-                    anchorCenters.append(CGPoint(x: rect.midX, y: rect.midY))
+                    if enforceWebViewport && !webAreas.isEmpty {
+                        searchRoots = webAreas
+                    }
                 }
 
-                let isEditableInput = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(role)
-                let actionable = isActionableRole(role: role, subrole: subrole, title: cleanTitle, value: cleanVal) || (isEditableInput && !low.isEmpty)
+                let urlHandleAnchor: String = {
+                    let lowU = activePageURL.lowercased()
+                    guard let range = lowU.range(of: #"(?:x|twitter)\.com/([a-z0-9_]{2,24})(?:[/?#]|$)"#, options: .regularExpression) else {
+                        return ""
+                    }
+                    let matched = String(lowU[range])
+                    let slug = matched.components(separatedBy: "/").last?.trimmingCharacters(in: CharacterSet(charactersIn: "/?#")) ?? ""
+                    if ["home", "explore", "notifications", "messages", "search", "settings", "i"].contains(slug) { return "" }
+                    return slug
+                }()
 
-                if actionable && !low.isEmpty {
-                    let shortRole = role.replacingOccurrences(of: "AX", with: "").lowercased()
-                    // Allow editable inputs (e.g. 'Post your reply' TextArea) to match even if model mistakenly passed `role_filter="button"`!
-                    let roleMatches = roleNeedle.isEmpty || shortRole.contains(roleNeedle) || isEditableInput
-                    if roleMatches {
+                // Resolution-agnostic webpage viewport: use the REAL `AXWebArea` frame intersection on ANY monitor size
+                // (tiny 720p laptop, compact Arc/Safari toolbar, split-view pane, or 85" 4K TV — zero hardcoded 82px cutoff!)
+                let dynamicTopChrome = min(72.0, max(38.0, winBounds.height * 0.065))
+                let fallbackWebRect = CGRect(
+                    x: winBounds.minX + 2.0,
+                    y: winBounds.minY + (enforceWebViewport ? dynamicTopChrome : 0.0),
+                    width: max(60.0, winBounds.width - 4.0),
+                    height: max(80.0, winBounds.height - (enforceWebViewport ? dynamicTopChrome + 4.0 : 2.0))
+                )
+                let webViewportRect: CGRect = {
+                    if enforceWebViewport && !webAreaUnion.isNull {
+                        let clipped = webAreaUnion.intersection(winBounds.insetBy(dx: -4, dy: -4))
+                        if !clipped.isNull && clipped.width >= 60 && clipped.height >= 60 {
+                            return clipped.insetBy(dx: -4, dy: -4)
+                        }
+                    }
+                    return fallbackWebRect
+                }()
+
+                var candidates: [Candidate] = []
+                var textFallbackCandidates: [Candidate] = []
+                var fuzzyPool: [Candidate] = []
+                var anchorCenters: [CGPoint] = []
+                let collapsedNeedle = Self.collapsedAlphaNum(needle)
+
+                var seenHashes: Set<CFHashCode> = []
+                var queue: [(AXUIElement, Int)] = searchRoots.map { ($0, 0) }
+                var visited = 0
+                let maxVisited = 25_000
+
+                while !queue.isEmpty && visited < maxVisited {
+                    let (cur, depth) = queue.removeFirst()
+                    let h = CFHash(cur)
+                    if seenHashes.contains(h) { continue }
+                    seenHashes.insert(h)
+                    visited += 1
+
+                    let role = copyStringAttr(cur, kAXRoleAttribute as String) ?? ""
+                    let subrole = copyStringAttr(cur, kAXSubroleAttribute as String) ?? ""
+                    var title = copyStringAttr(cur, kAXTitleAttribute as String)
+                        ?? copyStringAttr(cur, kAXDescriptionAttribute as String)
+                        ?? copyStringAttr(cur, kAXHelpAttribute as String)
+                        ?? copyStringAttr(cur, kAXPlaceholderValueAttribute as String)
+                        ?? ""
+                    let placeholder = (copyStringAttr(cur, kAXPlaceholderValueAttribute as String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+                    // Extract child static text for buttons, links, menu items, sidebar rows, AND compact web/Electron list items (<tp-yt-paper-item>, sidebar chat threads)!
+                    let curRect = copyFrame(cur)
+                    let isCompactGroupRow = (role == "AXGroup" || role == "AXGenericElement")
+                        && (subrole.contains("Button") || ((curRect?.height ?? 999) <= 76 && (curRect?.width ?? 999) <= 640))
+                    if title.isEmpty && (["AXButton", "AXLink", "AXTab", "AXRadioButton", "AXMenuItem", "AXRow", "AXOutlineRow", "AXCell"].contains(role) || isCompactGroupRow) {
+                        title = extractChildStaticText(cur, maxDepth: 3)
+                    }
+
+                    let val = copyStringAttr(cur, kAXValueAttribute as String) ?? ""
+                    let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanVal = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let combined = [cleanTitle, placeholder, cleanVal]
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let low = combined.lowercased()
+
+                    // Exempt open menus & popovers anywhere inside the window (or floating slightly outside in split view!)
+                    let isMenuOrPopupNode = ["AXMenuBarItem", "AXMenuItem", "AXMenu", "AXPopover"].contains(role)
+                    let allowedRect = isMenuOrPopupNode
+                        ? winBounds.insetBy(dx: -48, dy: -48)
+                        : (enforceWebViewport ? webViewportRect : winBounds.insetBy(dx: -6, dy: -6))
+
+                    if let rect = curRect,
+                       rect.width >= 6, rect.height >= 6,
+                       unionBounds.intersects(rect),
+                       allowedRect.contains(CGPoint(x: rect.midX, y: rect.midY)) {
+
+                        if !nearNeedle.isEmpty && !low.isEmpty && low.contains(nearNeedle) {
+                            anchorCenters.append(CGPoint(x: rect.midX, y: rect.midY))
+                        }
+
+                        let isEditableInput = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(role)
+                        let isRowControl = ["AXRow", "AXOutlineRow", "AXMenuItem"].contains(role)
+                        let actionable = isActionableRole(role: role, subrole: subrole, title: cleanTitle, value: cleanVal)
+                            || (isEditableInput && !low.isEmpty)
+                            || (isRowControl && !low.isEmpty)
+
                         let lowTitleOnly = (cleanTitle.isEmpty ? placeholder : cleanTitle).lowercased()
-                        var score: Double = 0
-                        if lowTitleOnly == needle || low == needle || placeholder.lowercased() == needle {
-                            score = 1350
-                        } else if lowTitleOnly.hasPrefix(needle + " ") || lowTitleOnly.hasSuffix(" " + needle) {
-                            score = 960
-                        } else if lowTitleOnly.hasPrefix(needle) {
-                            score = 800
-                        } else if low.contains(needle) {
-                            score = 540
-                        }
+                        // Split-view ellipsis truncation match (e.g. narrow sidebar shows "gemini computer co…" for "Gemini Computer Control")!
+                        let ellipsisStemMatch: Bool = {
+                            guard lowTitleOnly.hasSuffix("…") || lowTitleOnly.hasSuffix("...") else { return false }
+                            var stem = lowTitleOnly
+                            while stem.hasSuffix("...") || stem.hasSuffix("…") {
+                                if stem.hasSuffix("...") { stem.removeLast(3) }
+                                else if stem.hasSuffix("…") { stem.removeLast(1) }
+                            }
+                            stem = stem.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return stem.count >= 6 && needle.hasPrefix(stem)
+                        }()
 
-                        let disp = !cleanTitle.isEmpty ? cleanTitle : (!placeholder.isEmpty ? placeholder : cleanVal)
-                        if score > 0 {
-                            if role == "AXButton" || role == "AXLink" || role == "AXTab" || role == "AXRadioButton" {
-                                score += 160
-                            }
-                            if isEditableInput && (needle.contains("reply") || needle.contains("search") || needle.contains("message") || needle.contains("write") || needle.contains("happening")) {
-                                score += 450 // Prefer actual reply/search input box over adjacent submit button!
-                            }
-                            // CRITICAL MULTI-BUTTON DISAMBIGUATION (e.g. 4 'Follow' buttons on screen!):
-                            // 1) If `nearText` appears directly inside the button's own label (e.g. 'Follow @alex_dev' contains 'alex'), massive +2800 boost!
-                            if !nearNeedle.isEmpty && low.contains(nearNeedle) {
-                                score += 2800
-                            }
-                            // 2) If viewing a user profile URL (`x.com/alex_dev`) and button label contains `@alex_dev`, massive +2000 boost!
-                            if !urlHandleAnchor.isEmpty && low.contains(urlHandleAnchor) {
-                                score += 2000
-                            }
-                            // 3) Deprioritize right-rail 'Who to follow' / auxiliary sidebar buttons (`relX > 0.76`) when main-column buttons exist!
-                            let relX = (Double(rect.midX) - Double(winBounds.minX)) / max(1.0, Double(winBounds.width))
-                            if enforceWebViewport && winBounds.width >= 900 && relX > 0.76 {
-                                score -= 420
-                            }
+                        if actionable && !low.isEmpty {
+                            let shortRole = role.replacingOccurrences(of: "AX", with: "").lowercased()
+                            let roleMatches = roleNeedle.isEmpty || shortRole.contains(roleNeedle) || isEditableInput
+                            if roleMatches {
+                                var score: Double = 0
+                                if lowTitleOnly == needle || low == needle || placeholder.lowercased() == needle {
+                                    score = 1350
+                                } else if lowTitleOnly.hasPrefix(needle + ",") || lowTitleOnly.hasPrefix(needle + " (") || lowTitleOnly.hasPrefix(needle + " -") {
+                                    score = 1220
+                                } else if lowTitleOnly.hasPrefix(needle + " ") || lowTitleOnly.hasSuffix(" " + needle) {
+                                    score = 960
+                                } else if lowTitleOnly.hasPrefix(needle) {
+                                    score = 820
+                                } else if ellipsisStemMatch {
+                                    score = 810
+                                } else if low.contains(needle) {
+                                    score = 540
+                                }
 
-                            candidates.append(
-                                Candidate(
-                                    element: cur,
-                                    role: role.replacingOccurrences(of: "AX", with: ""),
-                                    label: disp,
-                                    rect: rect,
-                                    baseScore: score
-                                )
-                            )
-                        } else if collapsedNeedle.count >= 4 && fuzzyPool.count < 260 && disp.count <= 90 {
-                            fuzzyPool.append(
-                                Candidate(
-                                    element: cur,
-                                    role: role.replacingOccurrences(of: "AX", with: ""),
-                                    label: disp,
-                                    rect: rect,
-                                    baseScore: 420
-                                )
-                            )
+                                let disp = !cleanTitle.isEmpty ? cleanTitle : (!placeholder.isEmpty ? placeholder : cleanVal)
+                                if score > 0 {
+                                    if ["AXButton", "AXLink", "AXTab", "AXRadioButton", "AXMenuItem", "AXPopUpButton"].contains(role) {
+                                        score += 160
+                                    }
+                                    if isEditableInput && (needle.contains("reply") || needle.contains("search") || needle.contains("message") || needle.contains("write") || needle.contains("happening")) {
+                                        score += 450
+                                    }
+                                    if !nearNeedle.isEmpty && low.contains(nearNeedle) {
+                                        score += 2800
+                                    }
+                                    if !urlHandleAnchor.isEmpty && low.contains(urlHandleAnchor) {
+                                        score += 2000
+                                    }
+                                    // ONLY deprioritize right-rail 'Who to follow' sidebars when the browser window is wide enough (>=1080pt)
+                                    // to actually display a right sidebar AND the element is below the top navigation header (`relY > 0.16`)!
+                                    let relX = (Double(rect.midX) - Double(winBounds.minX)) / max(1.0, Double(winBounds.width))
+                                    let relY = (Double(rect.midY) - Double(winBounds.minY)) / max(1.0, Double(winBounds.height))
+                                    if enforceWebViewport && winBounds.width >= 1080 && relX > 0.76 && relY > 0.16 {
+                                        score -= 420
+                                    }
+
+                                    candidates.append(
+                                        Candidate(
+                                            element: cur,
+                                            role: role.replacingOccurrences(of: "AX", with: ""),
+                                            label: disp,
+                                            rect: rect,
+                                            baseScore: score
+                                        )
+                                    )
+                                } else if collapsedNeedle.count >= 4 && fuzzyPool.count < 260 && disp.count <= 90 {
+                                    fuzzyPool.append(
+                                        Candidate(
+                                            element: cur,
+                                            role: role.replacingOccurrences(of: "AX", with: ""),
+                                            label: disp,
+                                            rect: rect,
+                                            baseScore: 420
+                                        )
+                                    )
+                                }
+                            }
+                        } else if !low.isEmpty && (["AXStaticText", "AXHeading", "AXCell"].contains(role) || isCompactGroupRow) {
+                            let isHoverBubble = low.hasPrefix("http") && rect.midY > (winBounds.maxY - 32)
+                            if !isHoverBubble && rect.width <= winBounds.width * 0.92 && rect.height <= 320 {
+                                let disp = cleanTitle.isEmpty ? cleanVal : cleanTitle
+                                var tScore: Double = 0
+                                if low == needle || lowTitleOnly == needle {
+                                    tScore = 940
+                                } else if ellipsisStemMatch {
+                                    tScore = 790
+                                } else if roleNeedle.isEmpty && low.contains(needle) {
+                                    tScore = 510
+                                }
+                                if tScore > 0 {
+                                    textFallbackCandidates.append(
+                                        Candidate(
+                                            element: cur,
+                                            role: role.replacingOccurrences(of: "AX", with: ""),
+                                            label: disp,
+                                            rect: rect,
+                                            baseScore: tScore
+                                        )
+                                    )
+                                } else if roleNeedle.isEmpty && collapsedNeedle.count >= 4 && fuzzyPool.count < 260 && disp.count <= 90 {
+                                    fuzzyPool.append(
+                                        Candidate(
+                                            element: cur,
+                                            role: role.replacingOccurrences(of: "AX", with: ""),
+                                            label: disp,
+                                            rect: rect,
+                                            baseScore: 360
+                                        )
+                                    )
+                                }
+                            }
                         }
                     }
-                } else if !low.isEmpty && (role == "AXStaticText" || role == "AXHeading" || role == "AXCell") {
-                    // Secondary fallback for clicking posts, trending rows, cards, placeholder labels ('Post your reply'), or usernames!
-                    let isHoverBubble = low.hasPrefix("http") && rect.midY > (winBounds.maxY - 32)
-                    if !isHoverBubble && rect.width <= winBounds.width * 0.92 && rect.height <= 320 {
-                        let disp = cleanTitle.isEmpty ? cleanVal : cleanTitle
-                        var tScore: Double = 0
-                        if low == needle {
-                            tScore = 920
-                        } else if roleNeedle.isEmpty && low.contains(needle) {
-                            tScore = 490
-                        }
-                        if tScore > 0 {
-                            textFallbackCandidates.append(
-                                Candidate(
-                                    element: cur,
-                                    role: role.replacingOccurrences(of: "AX", with: ""),
-                                    label: disp,
-                                    rect: rect,
-                                    baseScore: tScore
-                                )
-                            )
-                        } else if roleNeedle.isEmpty && collapsedNeedle.count >= 4 && fuzzyPool.count < 260 && disp.count <= 90 {
-                            fuzzyPool.append(
-                                Candidate(
-                                    element: cur,
-                                    role: role.replacingOccurrences(of: "AX", with: ""),
-                                    label: disp,
-                                    rect: rect,
-                                    baseScore: 360
-                                )
-                            )
+
+                    if depth < 52 {
+                        for ch in copyPureChildren(cur) {
+                            queue.append((ch, depth + 1))
                         }
                     }
                 }
+
+                if candidates.isEmpty && !textFallbackCandidates.isEmpty {
+                    candidates = textFallbackCandidates
+                }
+
+                if candidates.isEmpty && collapsedNeedle.count >= 4 {
+                    for var item in fuzzyPool {
+                        let cLabel = Self.collapsedAlphaNum(item.label)
+                        if cLabel == collapsedNeedle {
+                            item.baseScore += 350
+                            candidates.append(item)
+                        } else if cLabel.contains(collapsedNeedle) && collapsedNeedle.count >= 5 {
+                            item.baseScore += 180
+                            candidates.append(item)
+                        }
+                    }
+                }
+                return (candidates, anchorCenters, visited)
             }
 
-            // Deep DOM support (React Native Web / X / YouTube / Notion / Figma routinely nest 32-48 levels deep!)
-            if depth < 52 {
-                for ch in copyPureChildren(cur) {
-                    queue.append((ch, depth + 1))
+            var (candidates, anchorCenters, visited) = scanAppOnce()
+            // Lazy Electron / WebView AX Hydration Retry:
+            // On first wake in Electron apps (`Grok Bot`, `Antigravity`, `Comet`, `Obsidian`), setting `AXManualAccessibility = true`
+            // takes ~100ms to populate the inner DOM tree. Retry once cleanly before reporting not found!
+            if candidates.isEmpty && !isCrossFallbackApp {
+                usleep(110_000)
+                (candidates, anchorCenters, visited) = scanAppOnce()
+            }
+            lastVisitedCount = visited
+
+            if candidates.isEmpty {
+                continue
+            }
+
+            DisplayGeometry.recordCapturedDisplay(appDispID)
+
+            // Apply spatial `nearText` proximity scoring if anchor(s) were found on screen!
+            for i in 0..<candidates.count {
+                if !anchorCenters.isEmpty {
+                    let cPt = CGPoint(x: candidates[i].rect.midX, y: candidates[i].rect.midY)
+                    let minDist = anchorCenters.map { hypot(cPt.x - $0.x, cPt.y - $0.y) }.min() ?? 9999
+                    candidates[i].baseScore += 1400.0 / (1.0 + Double(minDist) / 55.0)
                 }
             }
-        }
 
-        if candidates.isEmpty && !textFallbackCandidates.isEmpty {
-            candidates = textFallbackCandidates
-        }
+            candidates.sort { $0.baseScore > $1.baseScore }
+            let winner = candidates[0]
+            let center = CGPoint(x: winner.rect.midX, y: winner.rect.midY)
+            let (normX, normY) = DisplayGeometry.normalize(point: center, in: dispBounds)
 
-        // Strict Fuzzy OCR / collapsed-letter match fallback (e.g. 'Fluurry' -> 'Flurry' / 'McFlurry').
-        // NEVER allow reverse short-label containment (`"postyoureply".contains("post")`), which previously misclicked 'Post'!
-        if candidates.isEmpty && collapsedNeedle.count >= 4 {
-            for var item in fuzzyPool {
-                let cLabel = Self.collapsedAlphaNum(item.label)
-                if cLabel == collapsedNeedle {
-                    item.baseScore += 350
-                    candidates.append(item)
-                } else if cLabel.contains(collapsedNeedle) && collapsedNeedle.count >= 5 {
-                    item.baseScore += 180
-                    candidates.append(item)
+            // Highlight exact locked hitbox on Jarvis HUD
+            Task { @MainActor in
+                let box = HUDAnnotation(
+                    id: "lock-\(UUID().uuidString.prefix(6))",
+                    kind: .box,
+                    x: Double(winner.rect.origin.x),
+                    y: Double(winner.rect.origin.y),
+                    width: Double(winner.rect.width),
+                    height: Double(winner.rect.height),
+                    toX: nil,
+                    toY: nil,
+                    label: "LOCKED // \(winner.label.prefix(28))",
+                    color: "emerald",
+                    expiresAt: Date().addingTimeInterval(2.0)
+                )
+                AppState.shared.addAnnotation(box)
+            }
+
+            var clickedOk = false
+            var clickDetail = ""
+
+            if !useHardwareClick {
+                if AXUIElementPerformAction(winner.element, kAXPressAction as CFString) == .success {
+                    clickedOk = true
+                    clickDetail = "AXPress on '\(winner.label)' [\(winner.role)] in \(app.localizedName ?? "")"
                 }
             }
-        }
 
-        guard !candidates.isEmpty else {
+            if !clickedOk {
+                _ = WindowStateManager.shared.forceActivateApp(app, axApp: appEl)
+                usleep(20_000)
+                let (ok, msg) = InputDriver.shared.clickPoint(center, button: "left", clickCount: 1, smoothMove: true, allowMagneticSnap: false)
+                clickedOk = ok
+                clickDetail = "Dead-on center click on '\(winner.label)' [\(winner.role)]\(isCrossFallbackApp ? " [split-pane \(app.localizedName ?? "")]" : "") -> \(msg)"
+            }
+
             return [
-                "success": false,
+                "success": clickedOk,
+                "matched_label": String(winner.label.prefix(100)),
+                "matched_role": winner.role,
                 "app_name": app.localizedName ?? "",
-                "visited_nodes": visited,
-                "error": "No clickable UI element matching '\(targetText)' found on screen in '\(app.localizedName ?? "")'."
+                "cross_pane_switched": isCrossFallbackApp,
+                "norm_x": normX,
+                "norm_y": normY,
+                "screen_x": Int(center.x),
+                "screen_y": Int(center.y),
+                "candidates_found": candidates.count,
+                "message": clickDetail
             ]
         }
 
-        // Apply spatial `nearText` proximity scoring if anchor(s) were found on screen!
-        for i in 0..<candidates.count {
-            if !anchorCenters.isEmpty {
-                let cPt = CGPoint(x: candidates[i].rect.midX, y: candidates[i].rect.midY)
-                let minDist = anchorCenters.map { hypot(cPt.x - $0.x, cPt.y - $0.y) }.min() ?? 9999
-                candidates[i].baseScore += 1400.0 / (1.0 + Double(minDist) / 55.0)
-            }
-        }
-
-        candidates.sort { $0.baseScore > $1.baseScore }
-        let winner = candidates[0]
-        let center = CGPoint(x: winner.rect.midX, y: winner.rect.midY)
-        let normX = max(0, min(999, Int((Double(center.x) / screenW) * 1000.0)))
-        let normY = max(0, min(999, Int((Double(center.y) / screenH) * 1000.0)))
-
-        // Highlight exact locked hitbox on Jarvis HUD
-        Task { @MainActor in
-            let box = HUDAnnotation(
-                id: "lock-\(UUID().uuidString.prefix(6))",
-                kind: .box,
-                x: Double(winner.rect.origin.x),
-                y: Double(winner.rect.origin.y),
-                width: Double(winner.rect.width),
-                height: Double(winner.rect.height),
-                toX: nil,
-                toY: nil,
-                label: "LOCKED // \(winner.label.prefix(28))",
-                color: "emerald",
-                expiresAt: Date().addingTimeInterval(2.2)
-            )
-            AppState.shared.addAnnotation(box)
-        }
-
-        var clickedOk = false
-        var clickDetail = ""
-
-        if !useHardwareClick {
-            // Split Control background AXPress first
-            if AXUIElementPerformAction(winner.element, kAXPressAction as CFString) == .success {
-                clickedOk = true
-                clickDetail = "AXPress on '\(winner.label)' [\(winner.role)] in \(app.localizedName ?? "")"
-            }
-        }
-
-        if !clickedOk {
-            app.activate()
-            usleep(50_000)
-            let (ok, msg) = InputDriver.shared.clickPoint(center, button: "left", clickCount: 1, smoothMove: true, allowMagneticSnap: false)
-            clickedOk = ok
-            clickDetail = "Dead-on center click on '\(winner.label)' [\(winner.role)] -> \(msg)"
-        }
-
         return [
-            "success": clickedOk,
-            "matched_label": String(winner.label.prefix(100)),
-            "matched_role": winner.role,
-            "app_name": app.localizedName ?? "",
-            "norm_x": normX,
-            "norm_y": normY,
-            "screen_x": Int(center.x),
-            "screen_y": Int(center.y),
-            "candidates_found": candidates.count,
-            "message": clickDetail
+            "success": false,
+            "app_name": initialApp.localizedName ?? "",
+            "visited_nodes": lastVisitedCount,
+            "error": "No clickable UI element matching '\(targetText)' found on screen in '\(initialApp.localizedName ?? "")'."
         ]
     }
 
@@ -1124,9 +1219,10 @@ final class AccessibilityMapper: @unchecked Sendable {
             return ["success": false, "found_input": false, "error": "Target application not running."]
         }
 
-        let screenFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
-        let screenW = max(1.0, Double(screenFrame.width))
-        let screenH = max(1.0, Double(screenFrame.height))
+        let appDispID = DisplayGeometry.activeTargetDisplayID(forApp: app)
+        DisplayGeometry.recordCapturedDisplay(appDispID)
+        let dispBounds = DisplayGeometry.quartzBounds(for: appDispID)
+        let unionBounds = DisplayGeometry.allDisplaysUnionQuartzBounds()
 
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
         _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
@@ -1136,7 +1232,7 @@ final class AccessibilityMapper: @unchecked Sendable {
         let needle = fieldHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         // Find primary content window bounds so we strictly target inputs inside THIS window (never stray profile pickers!)
-        let winBounds = primaryContentWindowBounds(for: app, fallbackScreen: screenFrame)
+        let winBounds = primaryContentWindowBounds(for: app, fallbackScreen: dispBounds)
         let winTopY = Double(winBounds.minY)
 
         struct InputHit {
@@ -1147,85 +1243,89 @@ final class AccessibilityMapper: @unchecked Sendable {
             let score: Double
         }
 
-        var hits: [InputHit] = []
-        var seenHashes: Set<CFHashCode> = []
-        var queue: [(AXUIElement, Int, Bool)] = deduplicatedApplicationRoots(appEl).map { ($0, 0, false) }
-        var visited = 0
+        func scanInputsOnce() -> [InputHit] {
+            var hits: [InputHit] = []
+            var seenHashes: Set<CFHashCode> = []
+            var queue: [(AXUIElement, Int, Bool)] = deduplicatedApplicationRoots(appEl).map { ($0, 0, false) }
+            var visited = 0
 
-        while !queue.isEmpty && visited < 25_000 {
-            let (cur, depth, insideWebArea) = queue.removeFirst()
-            let h = CFHash(cur)
-            if seenHashes.contains(h) { continue }
-            seenHashes.insert(h)
-            visited += 1
-            let role = copyStringAttr(cur, kAXRoleAttribute as String) ?? ""
-            let nowInWeb = insideWebArea || (role == "AXWebArea")
+            while !queue.isEmpty && visited < 25_000 {
+                let (cur, depth, insideWebArea) = queue.removeFirst()
+                let h = CFHash(cur)
+                if seenHashes.contains(h) { continue }
+                seenHashes.insert(h)
+                visited += 1
+                let role = copyStringAttr(cur, kAXRoleAttribute as String) ?? ""
+                let nowInWeb = insideWebArea || (role == "AXWebArea")
 
-            if editableRoles.contains(role),
-               let rect = copyFrame(cur),
-               rect.width >= 36, rect.height >= 14,
-               Double(rect.maxX) > 0, Double(rect.maxY) > 0,
-               Double(rect.minX) < screenW, Double(rect.minY) < screenH,
-               winBounds.insetBy(dx: -4, dy: -4).contains(CGPoint(x: rect.midX, y: rect.midY)) {
+                if editableRoles.contains(role),
+                   let rect = copyFrame(cur),
+                   rect.width >= 36, rect.height >= 14,
+                   unionBounds.intersects(rect),
+                   winBounds.insetBy(dx: -6, dy: -6).contains(CGPoint(x: rect.midX, y: rect.midY)) {
 
-                let title = (copyStringAttr(cur, kAXTitleAttribute as String) ?? "")
-                let desc = (copyStringAttr(cur, kAXDescriptionAttribute as String) ?? "")
-                let ph = (copyStringAttr(cur, kAXPlaceholderValueAttribute as String) ?? "")
-                var parentHint = ""
-                var pRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &pRef) == .success,
-                   let par = pRef, CFGetTypeID(par) == AXUIElementGetTypeID() {
-                    let pEl = par as! AXUIElement
-                    let pSub = copyStringAttr(pEl, kAXSubroleAttribute as String) ?? ""
-                    let pDesc = copyStringAttr(pEl, kAXDescriptionAttribute as String) ?? ""
-                    let pTitle = copyStringAttr(pEl, kAXTitleAttribute as String) ?? ""
-                    parentHint = "\(pSub) \(pDesc) \(pTitle)"
-                }
-                let meta = "\(title) \(desc) \(ph) \(parentHint)".trimmingCharacters(in: .whitespacesAndNewlines)
-                let lowMeta = meta.lowercased()
-
-                let isOmnibox = !nowInWeb && (Double(rect.minY) - winTopY < 105.0)
-                let isBrowserTabSearch = !nowInWeb && (lowMeta.contains("search tabs") || lowMeta.contains("tab search"))
-                if excludeBrowserAddressBar && (isOmnibox || isBrowserTabSearch) {
-                    // Strictly skip Chrome's URL omnibox AND Chrome's 'Search Tabs ⇧⌘A' popup when looking for an in-page search/reply input!
-                } else if excludeBrowserAddressBar && isBrowserAppForInput(app) && !nowInWeb {
-                    // Inside a web browser, `focusEditableInput(excludeBrowserAddressBar: true)` MUST only focus real webpage inputs inside `AXWebArea`!
-                } else {
-                    var score: Double = nowInWeb ? 420.0 : 180.0
-                    if (role == "AXSearchField" || role == "AXComboBox") && needle.contains("search") {
-                        score += 620.0
+                    let title = (copyStringAttr(cur, kAXTitleAttribute as String) ?? "")
+                    let desc = (copyStringAttr(cur, kAXDescriptionAttribute as String) ?? "")
+                    let ph = (copyStringAttr(cur, kAXPlaceholderValueAttribute as String) ?? "")
+                    var parentHint = ""
+                    var pRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &pRef) == .success,
+                       let par = pRef, CFGetTypeID(par) == AXUIElementGetTypeID() {
+                        let pEl = par as! AXUIElement
+                        let pSub = copyStringAttr(pEl, kAXSubroleAttribute as String) ?? ""
+                        let pDesc = copyStringAttr(pEl, kAXDescriptionAttribute as String) ?? ""
+                        let pTitle = copyStringAttr(pEl, kAXTitleAttribute as String) ?? ""
+                        parentHint = "\(pSub) \(pDesc) \(pTitle)"
                     }
-                    // Top-of-page in-web inputs (e.g. X Explore/Home search bar, YouTube search, Amazon search)
-                    if nowInWeb && needle.contains("search") && (Double(rect.minY) - winTopY) < 250.0 {
-                        score += 340.0
-                    }
-                    if !needle.isEmpty {
-                        if lowMeta == needle {
-                            score += 900.0
-                        } else if lowMeta.contains(needle) {
-                            score += 650.0
-                        } else {
-                            for tok in needle.split(separator: " ") where tok.count >= 3 && lowMeta.contains(tok) {
-                                score += 260.0
+                    let meta = "\(title) \(desc) \(ph) \(parentHint)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    let lowMeta = meta.lowercased()
+
+                    let isOmnibox = !nowInWeb && (Double(rect.minY) - winTopY < 105.0)
+                    let isBrowserTabSearch = !nowInWeb && (lowMeta.contains("search tabs") || lowMeta.contains("tab search"))
+                    if excludeBrowserAddressBar && (isOmnibox || isBrowserTabSearch) {
+                    } else if excludeBrowserAddressBar && isBrowserAppForInput(app) && !nowInWeb {
+                    } else {
+                        var score: Double = nowInWeb ? 420.0 : 220.0
+                        if (role == "AXSearchField" || role == "AXComboBox") && needle.contains("search") {
+                            score += 620.0
+                        }
+                        if nowInWeb && needle.contains("search") && (Double(rect.minY) - winTopY) < 250.0 {
+                            score += 340.0
+                        }
+                        if !needle.isEmpty {
+                            if lowMeta == needle {
+                                score += 900.0
+                            } else if lowMeta.contains(needle) {
+                                score += 650.0
+                            } else {
+                                for tok in needle.split(separator: " ") where tok.count >= 3 && lowMeta.contains(tok) {
+                                    score += 260.0
+                                }
                             }
                         }
+                        if copyBoolAttr(cur, kAXFocusedAttribute as String) == true {
+                            score += 180.0
+                        }
+                        hits.append(InputHit(element: cur, role: role.replacingOccurrences(of: "AX", with: ""), label: meta.isEmpty ? role : meta, rect: rect, score: score))
                     }
-                    if copyBoolAttr(cur, kAXFocusedAttribute as String) == true {
-                        score += 180.0
-                    }
-                    hits.append(InputHit(element: cur, role: role.replacingOccurrences(of: "AX", with: ""), label: meta.isEmpty ? role : meta, rect: rect, score: score))
                 }
-            }
 
-            if depth < 52 {
-                for ch in copyPureChildren(cur) {
-                    queue.append((ch, depth + 1, nowInWeb))
+                if depth < 52 {
+                    for ch in copyPureChildren(cur) {
+                        queue.append((ch, depth + 1, nowInWeb))
+                    }
                 }
             }
+            return hits
         }
 
-        // Only accept an input if it matched `fieldHint` OR is inside `AXWebArea` / `AXSearchField`
-        let qualified = hits.filter { $0.score >= 380.0 }.sorted { $0.score > $1.score }
+        var hits = scanInputsOnce()
+        var qualified = hits.filter { $0.score >= 380.0 }.sorted { $0.score > $1.score }
+        if qualified.isEmpty {
+            usleep(110_000)
+            hits = scanInputsOnce()
+            qualified = hits.filter { $0.score >= 380.0 }.sorted { $0.score > $1.score }
+        }
         guard let best = qualified.first else {
             return [
                 "success": false,
@@ -1236,8 +1336,9 @@ final class AccessibilityMapper: @unchecked Sendable {
         }
 
         let center = CGPoint(x: best.rect.midX, y: best.rect.midY)
-        app.activate()
-        usleep(45_000)
+        let (normX, normY) = DisplayGeometry.normalize(point: center, in: dispBounds)
+        _ = WindowStateManager.shared.forceActivateApp(app, axApp: appEl)
+        usleep(20_000)
         _ = AXUIElementSetAttributeValue(best.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         let (ok, msg) = InputDriver.shared.clickPoint(center, button: "left", clickCount: 1, smoothMove: true, allowMagneticSnap: false)
 
@@ -1247,8 +1348,8 @@ final class AccessibilityMapper: @unchecked Sendable {
             "matched_label": String(best.label.prefix(90)),
             "role": best.role,
             "app_name": app.localizedName ?? "",
-            "norm_x": max(0, min(999, Int((Double(center.x) / screenW) * 1000.0))),
-            "norm_y": max(0, min(999, Int((Double(center.y) / screenH) * 1000.0))),
+            "norm_x": normX,
+            "norm_y": normY,
             "screen_x": Int(center.x),
             "screen_y": Int(center.y),
             "message": "Focused editable input '\(best.label.prefix(40))' [\(best.role)] -> \(msg)"
@@ -1275,19 +1376,18 @@ final class AccessibilityMapper: @unchecked Sendable {
             return ["success": false, "error": "Target application not running."]
         }
 
-        let screenFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
-        let screenW = max(1.0, Double(screenFrame.width))
-        let screenH = max(1.0, Double(screenFrame.height))
+        let appDispID = DisplayGeometry.activeTargetDisplayID(forApp: app)
+        DisplayGeometry.recordCapturedDisplay(appDispID)
+        let dispBounds = DisplayGeometry.quartzBounds(for: appDispID)
 
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
         _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
         // Strictly constrain harvested blocks to the app's VISIBLE content pane (excluding tabs/omnibox & off-screen bottom nodes!)
-        let winBounds = primaryContentWindowBounds(for: app, fallbackScreen: screenFrame)
-        let isBrowser = ["google chrome", "safari", "comet", "microsoft edge", "brave browser", "arc", "firefox"]
-            .contains((app.localizedName ?? "").lowercased())
-        let topInset: CGFloat = isBrowser ? 86.0 : 34.0
+        let winBounds = primaryContentWindowBounds(for: app, fallbackScreen: dispBounds)
+        let isBrowser = WindowStateManager.knownBrowserNamesLower.contains((app.localizedName ?? "").lowercased())
+        let topInset: CGFloat = isBrowser ? min(82.0, max(42.0, winBounds.height * 0.07)) : 34.0
         let contentViewport = CGRect(
             x: winBounds.minX + 6.0,
             y: winBounds.minY + topInset,
@@ -1392,8 +1492,7 @@ final class AccessibilityMapper: @unchecked Sendable {
         func flushBlock() {
             let joined = currentLines.joined(separator: " | ").trimmingCharacters(in: .whitespacesAndNewlines)
             if joined.count >= 12 && blocks.count < maxBlocks {
-                let nx = max(0, min(999, Int((Double(blockCenterX) / screenW) * 1000.0)))
-                let ny = max(0, min(999, Int((Double(blockClickY) / screenH) * 1000.0)))
+                let (nx, ny) = DisplayGeometry.normalize(point: CGPoint(x: blockCenterX, y: blockClickY), in: dispBounds)
                 let bestURL = Self.pickBestPermalink(from: currentURLs)
                 blocks.append([
                     "text": String(joined.prefix(680)),
@@ -1458,8 +1557,7 @@ final class AccessibilityMapper: @unchecked Sendable {
         }
         flushBlock()
 
-        let winCenterNormX = max(50, min(950, Int((Double(winBounds.midX) / screenW) * 1000.0)))
-        let winCenterNormY = max(80, min(920, Int((Double(winBounds.midY) / screenH) * 1000.0)))
+        let (winCenterNormX, winCenterNormY) = DisplayGeometry.normalize(point: CGPoint(x: winBounds.midX, y: winBounds.midY), in: dispBounds)
 
         return [
             "success": true,
@@ -1512,20 +1610,20 @@ final class AccessibilityMapper: @unchecked Sendable {
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
         _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        app.activate()
-        // Give Electron / WebView apps 220ms to wake their AXWebArea tree when newly unminimized!
-        usleep(220_000)
+        _ = WindowStateManager.shared.forceActivateApp(app, axApp: appEl)
+        usleep(90_000)
 
-        let screenFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
-        let screenW = max(1.0, Double(screenFrame.width))
-        let screenH = max(1.0, Double(screenFrame.height))
+        let appDispID = DisplayGeometry.activeTargetDisplayID(forApp: app)
+        DisplayGeometry.recordCapturedDisplay(appDispID)
+        let dispBounds = DisplayGeometry.quartzBounds(for: appDispID)
+        let unionBounds = DisplayGeometry.allDisplaysUnionQuartzBounds()
 
         let snap = WindowStateManager.shared.snapshot(for: app)
         let primaryWin = snap.windows.first(where: { !$0.minimized })
-        let winMinX = Double(primaryWin?.x ?? 0)
-        let winMinY = Double(primaryWin?.y ?? 0)
-        let winW = Double(primaryWin?.width ?? Int(screenW))
-        let winH = Double(primaryWin?.height ?? Int(screenH))
+        let winMinX = Double(primaryWin?.x ?? Int(dispBounds.minX))
+        let winMinY = Double(primaryWin?.y ?? Int(dispBounds.minY))
+        let winW = Double(primaryWin?.width ?? Int(dispBounds.width))
+        let winH = Double(primaryWin?.height ?? Int(dispBounds.height))
 
         let editableRoles: Set<String> = ["AXTextArea", "AXTextField", "AXSearchField", "AXComboBox"]
         let hintLow = fieldHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1538,78 +1636,83 @@ final class AccessibilityMapper: @unchecked Sendable {
             let score: Double
         }
 
-        var candidates: [ComposerCandidate] = []
-        var visitedHashes: Set<CFHashCode> = []
-        var queue: [(AXUIElement, Int)] = deduplicatedApplicationRoots(appEl).map { ($0, 0) }
-        var visited = 0
+        func scanComposersOnce() -> ([ComposerCandidate], Int) {
+            var candidates: [ComposerCandidate] = []
+            var visitedHashes: Set<CFHashCode> = []
+            var queue: [(AXUIElement, Int)] = deduplicatedApplicationRoots(appEl).map { ($0, 0) }
+            var visited = 0
 
-        while !queue.isEmpty && visited < 14_000 {
-            let (cur, depth) = queue.removeFirst()
-            let h = CFHash(cur)
-            if visitedHashes.contains(h) { continue }
-            visitedHashes.insert(h)
-            visited += 1
+            while !queue.isEmpty && visited < 25_000 {
+                let (cur, depth) = queue.removeFirst()
+                let h = CFHash(cur)
+                if visitedHashes.contains(h) { continue }
+                visitedHashes.insert(h)
+                visited += 1
 
-            let role = copyStringAttr(cur, kAXRoleAttribute as String) ?? ""
-            if editableRoles.contains(role),
-               let rect = copyFrame(cur),
-               rect.width >= 80, rect.height >= 18,
-               Double(rect.maxX) > 0, Double(rect.maxY) > 0,
-               Double(rect.minX) < screenW, Double(rect.minY) < screenH {
+                let role = copyStringAttr(cur, kAXRoleAttribute as String) ?? ""
+                if editableRoles.contains(role),
+                   let rect = copyFrame(cur),
+                   rect.width >= 70, rect.height >= 16,
+                   unionBounds.intersects(rect) {
 
-                let title = copyStringAttr(cur, kAXTitleAttribute as String) ?? ""
-                let desc = copyStringAttr(cur, kAXDescriptionAttribute as String) ?? ""
-                let ph = copyStringAttr(cur, kAXPlaceholderValueAttribute as String) ?? ""
-                let val = copyStringAttr(cur, kAXValueAttribute as String) ?? ""
-                let meta = "\(title) \(desc) \(ph)".trimmingCharacters(in: .whitespacesAndNewlines)
-                let lowMeta = "\(meta) \(val)".lowercased()
+                    let title = copyStringAttr(cur, kAXTitleAttribute as String) ?? ""
+                    let desc = copyStringAttr(cur, kAXDescriptionAttribute as String) ?? ""
+                    let ph = copyStringAttr(cur, kAXPlaceholderValueAttribute as String) ?? ""
+                    let val = copyStringAttr(cur, kAXValueAttribute as String) ?? ""
+                    let meta = "\(title) \(desc) \(ph)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    let lowMeta = "\(meta) \(val)".lowercased()
 
-                // Relative vertical & horizontal position inside the target app's main window (0.0 .. 1.0)
-                let relY = (Double(rect.midY) - winMinY) / max(1.0, winH)
-                let relX = (Double(rect.midX) - winMinX) / max(1.0, winW)
+                    let relY = (Double(rect.midY) - winMinY) / max(1.0, winH)
+                    let relX = (Double(rect.midX) - winMinX) / max(1.0, winW)
 
-                var score: Double = 200.0
-                if role == "AXTextArea" { score += 320.0 } // Rich chat & document editors are almost always AXTextArea!
-                if rect.width >= 260 { score += 180.0 }
+                    var score: Double = 200.0
+                    if role == "AXTextArea" { score += 320.0 }
+                    if rect.width >= min(260.0, winW * 0.35) { score += 180.0 }
 
-                if preferChatComposer {
-                    // Chat composers in Antigravity, Grok Bot, Claude, ChatGPT, Slack, Discord live in the lower 35% of the window!
-                    if relY >= 0.68 {
-                        score += 650.0 + (relY * 200.0)
-                    } else if relY <= 0.12 {
-                        score -= 350.0 // Penalize top URL/search omnibars when looking for a chat box
+                    if preferChatComposer {
+                        if relY >= 0.64 {
+                            score += 650.0 + (relY * 200.0)
+                        } else if relY <= 0.12 {
+                            score -= 350.0
+                        }
+                        if lowMeta.contains("what do you want to build today") && relY < 0.72 {
+                            score -= 500.0
+                        }
+                        if relX <= 0.68 { score += 90.0 }
                     }
-                    // Deprioritize embedded AI Studio preview prompt ('What do you want to build today?') if a real chat box exists below it
-                    if lowMeta.contains("what do you want to build today") && relY < 0.72 {
-                        score -= 500.0
+
+                    if !hintLow.isEmpty && lowMeta.contains(hintLow) {
+                        score += 800.0
                     }
-                    // Slight preference for primary left/center chat column when an app has a right browser preview split
-                    if relX <= 0.65 { score += 90.0 }
-                }
+                    if lowMeta.contains("message") || lowMeta.contains("ask") || lowMeta.contains("chat") || lowMeta.contains("prompt") || lowMeta.contains("reply") {
+                        score += 280.0
+                    }
 
-                if !hintLow.isEmpty && lowMeta.contains(hintLow) {
-                    score += 800.0
-                }
-                if lowMeta.contains("message") || lowMeta.contains("ask") || lowMeta.contains("chat") || lowMeta.contains("prompt") || lowMeta.contains("reply") {
-                    score += 280.0
-                }
-
-                candidates.append(
-                    ComposerCandidate(
-                        element: cur,
-                        role: role.replacingOccurrences(of: "AX", with: ""),
-                        label: meta.isEmpty ? role.replacingOccurrences(of: "AX", with: "") : meta,
-                        rect: rect,
-                        score: score
+                    candidates.append(
+                        ComposerCandidate(
+                            element: cur,
+                            role: role.replacingOccurrences(of: "AX", with: ""),
+                            label: meta.isEmpty ? role.replacingOccurrences(of: "AX", with: "") : meta,
+                            rect: rect,
+                            score: score
+                        )
                     )
-                )
-            }
+                }
 
-            if depth < 28 {
-                for ch in copyPureChildren(cur) {
-                    queue.append((ch, depth + 1))
+                if depth < 52 {
+                    for ch in copyPureChildren(cur) {
+                        queue.append((ch, depth + 1))
+                    }
                 }
             }
+            return (candidates, visited)
+        }
+
+        var (candidates, visited) = scanComposersOnce()
+        if candidates.isEmpty {
+            // Retry once after 140ms so newly unminimized/focused Electron apps (Grok Bot, Antigravity) finish hydrating AX DOM!
+            usleep(140_000)
+            (candidates, visited) = scanComposersOnce()
         }
 
         candidates.sort { $0.score > $1.score }
@@ -1787,7 +1890,9 @@ final class AccessibilityMapper: @unchecked Sendable {
         for child in children.prefix(8) {
             let cRole = copyStringAttr(child, kAXRoleAttribute as String) ?? ""
             if cRole == "AXStaticText" {
-                if let txt = copyStringAttr(child, kAXValueAttribute as String) ?? copyStringAttr(child, kAXTitleAttribute as String) {
+                if let txt = copyStringAttr(child, kAXValueAttribute as String)
+                    ?? copyStringAttr(child, kAXTitleAttribute as String)
+                    ?? copyStringAttr(child, kAXDescriptionAttribute as String) {
                     let clean = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !clean.isEmpty { pieces.append(clean) }
                 }
@@ -1884,7 +1989,10 @@ final class AccessibilityMapper: @unchecked Sendable {
         guard AXUIElementCopyAttributeValue(element, attr as CFString, &val) == .success, let v = val else {
             return nil
         }
-        if let str = v as? String { return str }
+        if let str = v as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : str
+        }
         if let num = v as? NSNumber { return num.stringValue }
         return nil
     }

@@ -40,7 +40,8 @@ CORE EXECUTION HIERARCHY (FASTEST & DEAD-ON ACCURATE FIRST):
 4. Browser MCP-First Execution & Zero-Miss Button/Input Clicking (`browser_mcp_action` & `click_element_by_text`):
    - Browser MCP (`tandem-browser`) is **ALWAYS ON BY DEFAULT** whenever working in Chrome, Safari, Edge, Comet, Brave, or Arc!
    - Whenever clicking ANY button, link, post, input placeholder (`"Post your reply"`), or profile action (`"Follow"`), call `click_element_by_text(target_text="...", near_text="...")` or `browser_mcp_action(action="click", target_or_url="...", near_or_value="...")` (pass the person's name/handle in `near_text` / `near_or_value` when multiple `"Follow"` or `"Reply"` buttons exist, e.g. `target_text="Follow", near_text="alex_dev"`!).
-   - **NEVER GUESS BLIND PIXEL COORDINATES (`click_screen_point`) ON WEBPAGES** when `click_element_by_text` / `browser_mcp_action` says a button wasn't found — read the returned `visible_clickable_elements_on_page` list or scroll instead so you never misclick banner images or popups!
+   - **NEVER GUESS BLIND PIXEL COORDINATES (`click_screen_point`) FOR NAMED BUTTONS, TABS, MENUS, OR SIDEBAR CHAT THREADS** in ANY app, browser, or split-view pane (e.g. `Grok Bot`'s `'Social Writer'` / `'Artist'` / `'Chief of Staff'`, YouTube's `'Account menu'` / `'Switch account'`, or X's `'Follow'` / `'Reply'`) — ALWAYS call `click_element_by_text(target_text="...", app_name="...")`! Only use `click_screen_point` for unlabelled canvas/3D/video coordinates!
+   - **FAST DETERMINISTIC APP & WINDOW COMMANDS**: For simple commands like *"open X"*, *"focus Antigravity"*, *"minimize Chrome/the browser"*, or *"tile two apps side-by-side"*, ALWAYS call `open_or_focus_app`, `manage_app_window`, or `snap_or_tile_windows` directly — NEVER write slow/fragile AppleScript (`run_macos_automation`) to open, focus, or minimize apps!
    - **NEVER INVENT OR GUESS TWEET/POST `/status/<digits>` URLs!** Only navigate to real URLs returned by tools or domain paths like `https://x.com/home`.
    - **DRAFT-BEFORE-SEND CONFIRMATION GATE (`draft_or_edit_text_in_field` + `confirm_and_send_draft`)**:
      * When writing/replying in chat apps (`Grok Bot`, `Antigravity`, `Slack`, `Discord`, `Messages`) or social reply boxes (`"Post your reply"`), Tandem AUTOMATICALLY stages the drafted text visibly inside the input box **WITHOUT sending it** (`staged_as_draft_awaiting_approval: True`) so if the user pauses mid-thought, nothing is sent prematurely!
@@ -461,13 +462,13 @@ def build_live_tool_declarations() -> list[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="draft_or_edit_text_in_field",
-            description="Zero-error <120ms text drafting & surgical find/replace editing inside ANY webpage input/reply box ('Post your reply', 'Add a comment', Gmail, Docs) or native macOS app! NEVER count Backspace/Arrow keys by hand — use `operation='set'` to draft text cleanly, `operation='edit'` (`find_text` -> `replace_with`, e.g. 'cooking?' -> 'cooking!') to fix words/punctuation in-place, `operation='append'` to add text/emojis at the end, or `operation='clear'` to wipe the box.",
+            description="Zero-error <120ms text drafting & surgical editing inside ANY webpage input/reply box ('Post your reply', 'Add a comment', Gmail, Docs) or native macOS app! NEVER count Backspace/Arrow keys by hand — use `operation='set'` to draft text cleanly, `operation='edit'` (`find_text` -> `replace_with`, e.g. 'cooking?' -> 'cooking!') to fix words/punctuation in-place, `operation='delete_after'` (`find_text`='episodes') to cleanly trim everything after an anchor word in 1 shot, `operation='delete_before'` (`find_text`='...') to trim everything before an anchor word, `operation='append'` to add text/emojis at the end, or `operation='clear'` to wipe the box.",
             parameters_json_schema={
                 "type": "object",
                 "properties": {
-                    "operation": {"type": "string", "description": "'set' (draft/replace all), 'edit' (surgical find_text -> replace_with), 'append' (add to end), or 'clear'."},
+                    "operation": {"type": "string", "description": "'set' (draft/replace all), 'edit' (surgical find_text -> replace_with), 'delete_after' (keep up to & including find_text), 'delete_before' (keep from find_text onward), 'append' (add to end), or 'clear'."},
                     "text": {"type": "string", "description": "Text to write (for 'set') or append (for 'append', e.g. ' 😈🔥')."},
-                    "find_text": {"type": "string", "description": "Substring or punctuation to replace when operation='edit' (e.g. 'cooking?')."},
+                    "find_text": {"type": "string", "description": "Target word/phrase/punctuation for 'edit', 'delete_after', or 'delete_before' (e.g. 'episodes' or 'cooking?')."},
                     "replace_with": {"type": "string", "description": "Replacement substring when operation='edit' (e.g. 'cooking!')."},
                     "field_hint": {"type": "string", "description": "Optional input placeholder/label to focus first, e.g. 'Post your reply' or 'Message Social Writer'."},
                     "app_name": {"type": "string", "description": "Optional app override (defaults to locked working app)."},

@@ -93,11 +93,12 @@ final class WorkflowRecorder: @unchecked Sendable {
         if now - lastClickTimestamp < 0.25 { return }
         lastClickTimestamp = now
 
-        let screen = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
-        let qx = Double(appKitLoc.x)
-        let qy = Double(screen.height - appKitLoc.y)
-        let normX = max(0, min(999, Int((qx / max(1.0, Double(screen.width))) * 1000.0)))
-        let normY = max(0, min(999, Int((qy / max(1.0, Double(screen.height))) * 1000.0)))
+        let primaryH = CGDisplayBounds(CGMainDisplayID()).height
+        let qPt = CGEvent(source: nil)?.location ?? CGPoint(x: appKitLoc.x, y: primaryH - appKitLoc.y)
+        let dispBounds = DisplayGeometry.quartzBounds(for: DisplayGeometry.displayID(containing: qPt))
+        let qx = Double(qPt.x)
+        let qy = Double(qPt.y)
+        let (normX, normY) = DisplayGeometry.normalize(point: qPt, in: dispBounds)
 
         guard AccessibilityMapper.shared.checkPermission(prompt: false) else { return }
         let sysWide = AXUIElementCreateSystemWide()
@@ -136,10 +137,9 @@ final class WorkflowRecorder: @unchecked Sendable {
 
             var tVal: CFTypeRef?
             var dVal: CFTypeRef?
-            let t = (AXUIElementCopyAttributeValue(cur, kAXTitleAttribute as CFString, &tVal) == .success ? (tVal as? String) : nil)
-                ?? (AXUIElementCopyAttributeValue(cur, kAXDescriptionAttribute as CFString, &dVal) == .success ? (dVal as? String) : nil)
-                ?? ""
-            let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawTitle = (AXUIElementCopyAttributeValue(cur, kAXTitleAttribute as CFString, &tVal) == .success ? (tVal as? String) : nil)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawDesc = (AXUIElementCopyAttributeValue(cur, kAXDescriptionAttribute as CFString, &dVal) == .success ? (dVal as? String) : nil)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let trimmed = !rawTitle.isEmpty ? rawTitle : rawDesc
             if !trimmed.isEmpty && trimmed.count <= 80 {
                 bestTitle = trimmed
                 if role == "AXButton" || role == "AXLink" || role == "AXTab" || role == "AXMenuItem" || role == "AXRadioButton" {

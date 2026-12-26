@@ -46,9 +46,8 @@ final class ScreenCaptureEngine: @unchecked Sendable {
         diffThreshold: Double = 1.0,
         force: Bool = false
     ) async -> CapturedFrameResult {
-        let mainBounds = await MainActor.run {
-            NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
-        }
+        let targetDispID = DisplayGeometry.activeTargetDisplayID()
+        let mainBounds = DisplayGeometry.quartzBounds(for: targetDispID)
         let screenW = Int(mainBounds.width)
         let screenH = Int(mainBounds.height)
 
@@ -68,7 +67,7 @@ final class ScreenCaptureEngine: @unchecked Sendable {
 
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let display = content.displays.first else {
+            guard let display = content.displays.first(where: { $0.displayID == targetDispID }) ?? content.displays.first else {
                 return CapturedFrameResult(
                     skipped: true,
                     diffPercent: 0.0,
@@ -81,6 +80,7 @@ final class ScreenCaptureEngine: @unchecked Sendable {
                     errorMessage: "No active display found."
                 )
             }
+            DisplayGeometry.recordCapturedDisplay(display.displayID)
 
             // Exclude Tandem's own floating HUD overlay so Gemini sees clean apps beneath it
             let excludedWindows = content.windows.filter { win in
@@ -199,17 +199,21 @@ final class ScreenCaptureEngine: @unchecked Sendable {
 
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let display = content.displays.first else {
+            let pointDispID = DisplayGeometry.displayID(containing: CGPoint(x: x, y: y))
+            guard let display = content.displays.first(where: { $0.displayID == pointDispID }) ?? content.displays.first else {
                 return CapturedFrameResult(
                     skipped: true, diffPercent: 0, jpegBase64: nil, width: 0, height: 0,
                     screenWidth: 0, screenHeight: 0, permissionGranted: true,
                     errorMessage: "No display available."
                 )
             }
+            let dispBounds = DisplayGeometry.quartzBounds(for: display.displayID)
+            let localX = x - Double(dispBounds.minX)
+            let localY = y - Double(dispBounds.minY)
 
             let filter = SCContentFilter(display: display, excludingWindows: [])
-            let clampedX = max(0, min(Double(display.width - 16), x))
-            let clampedY = max(0, min(Double(display.height - 16), y))
+            let clampedX = max(0, min(Double(display.width - 16), localX))
+            let clampedY = max(0, min(Double(display.height - 16), localY))
             let clampedW = max(32, min(Double(display.width) - clampedX, width))
             let clampedH = max(32, min(Double(display.height) - clampedY, height))
 

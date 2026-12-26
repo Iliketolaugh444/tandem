@@ -163,17 +163,17 @@ enum CursorSpeed: String, Codable, CaseIterable, Identifiable {
 
     var steps: Int {
         switch self {
-        case .fastest: return 3
-        case .normal:  return 8
-        case .teach:   return 18
+        case .fastest: return 2
+        case .normal:  return 4
+        case .teach:   return 16
         }
     }
 
     var stepDelayMicros: useconds_t {
         switch self {
-        case .fastest: return 4_500
-        case .normal:  return 8_000
-        case .teach:   return 12_000
+        case .fastest: return 2_500
+        case .normal:  return 3_500
+        case .teach:   return 11_000
         }
     }
 }
@@ -324,6 +324,7 @@ final class AppState: ObservableObject {
     // HUD & Subtitle State
     @Published var annotations: [HUDAnnotation] = []
     @Published var ghostCursor: GhostCursorOverlay? = nil
+    @Published var hudDisplayQuartzOrigin: CGPoint = .zero
     @Published var cursorSpeed: CursorSpeed = .normal
     @Published var hudDockLayout: HUDDockLayout = .topBar {
         didSet {

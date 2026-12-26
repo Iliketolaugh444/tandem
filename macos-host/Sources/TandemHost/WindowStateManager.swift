@@ -3,6 +3,151 @@ import AppKit
 import CoreGraphics
 import ApplicationServices
 
+/// Resolution- & Multi-Monitor-Agnostic Quartz Display Geometry Engine.
+/// Works identically across tiny 11" laptops (1280x720), Retina MacBooks, ultrawides, 65"-85" 4K/1080p TVs,
+/// and multi-display setups (including negative X/Y display arrangements to the left/above the primary monitor).
+enum DisplayGeometry {
+    private static let lock = NSLock()
+    private static var _lastCapturedDisplayID: CGDirectDisplayID = 0
+
+    static func recordCapturedDisplay(_ id: CGDirectDisplayID) {
+        guard id != 0 else { return }
+        lock.lock()
+        _lastCapturedDisplayID = id
+        lock.unlock()
+    }
+
+    static func activeDisplayIDs() -> [CGDirectDisplayID] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
+            return [CGMainDisplayID()]
+        }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success, count > 0 else {
+            return [CGMainDisplayID()]
+        }
+        return Array(ids.prefix(Int(count)))
+    }
+
+    static func quartzBounds(for displayID: CGDirectDisplayID) -> CGRect {
+        let b = CGDisplayBounds(displayID)
+        if b.width >= 320 && b.height >= 200 {
+            return b
+        }
+        let mainB = CGDisplayBounds(CGMainDisplayID())
+        return (mainB.width >= 320 && mainB.height >= 200) ? mainB : CGRect(x: 0, y: 0, width: 1920, height: 1080)
+    }
+
+    /// Union of ALL connected displays in Quartz top-left global coordinates (supports negative X/Y monitors & TVs!).
+    static func allDisplaysUnionQuartzBounds() -> CGRect {
+        let ids = activeDisplayIDs()
+        guard let first = ids.first else {
+            return CGRect(x: -10000, y: -10000, width: 20000, height: 20000)
+        }
+        var u = quartzBounds(for: first)
+        for id in ids.dropFirst() {
+            u = u.union(quartzBounds(for: id))
+        }
+        return u.insetBy(dx: -32, dy: -32)
+    }
+
+    static func displayID(containing quartzPoint: CGPoint) -> CGDirectDisplayID {
+        for id in activeDisplayIDs() {
+            if quartzBounds(for: id).contains(quartzPoint) {
+                return id
+            }
+        }
+        // Nearest display center fallback
+        var bestID = CGMainDisplayID()
+        var bestDist = Double.greatestFiniteMagnitude
+        for id in activeDisplayIDs() {
+            let b = quartzBounds(for: id)
+            let d = hypot(Double(b.midX - quartzPoint.x), Double(b.midY - quartzPoint.y))
+            if d < bestDist {
+                bestDist = d
+                bestID = id
+            }
+        }
+        return bestID
+    }
+
+    static func activeTargetDisplayID(forApp app: NSRunningApplication? = nil) -> CGDirectDisplayID {
+        if let targetApp = app {
+            let snap = WindowStateManager.shared.snapshot(for: targetApp)
+            if let w = snap.windows.first(where: { !$0.minimized }) {
+                let center = CGPoint(x: CGFloat(w.x) + CGFloat(w.width) * 0.5, y: CGFloat(w.y) + CGFloat(w.height) * 0.5)
+                return displayID(containing: center)
+            }
+        }
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            let snap = WindowStateManager.shared.snapshot(for: front)
+            if let w = snap.windows.first(where: { !$0.minimized }) {
+                let center = CGPoint(x: CGFloat(w.x) + CGFloat(w.width) * 0.5, y: CGFloat(w.y) + CGFloat(w.height) * 0.5)
+                return displayID(containing: center)
+            }
+        }
+        if let mouseLoc = CGEvent(source: nil)?.location {
+            return displayID(containing: mouseLoc)
+        }
+        return CGMainDisplayID()
+    }
+
+    static func lastCapturedOrActiveDisplayID() -> CGDirectDisplayID {
+        lock.lock()
+        let last = _lastCapturedDisplayID
+        lock.unlock()
+        if last != 0 && activeDisplayIDs().contains(last) {
+            return last
+        }
+        return activeTargetDisplayID()
+    }
+
+    static func nsScreen(for displayID: CGDirectDisplayID) -> NSScreen? {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        return NSScreen.screens.first { scr in
+            (scr.deviceDescription[key] as? NSNumber)?.uint32Value == displayID
+        } ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
+    /// Returns usable window-tiling bounds (excluding menu bar, notch & Dock) in Quartz top-left coordinates for `displayID`!
+    static func quartzVisibleBounds(for displayID: CGDirectDisplayID) -> CGRect {
+        let fullQ = quartzBounds(for: displayID)
+        let primaryH = CGDisplayBounds(CGMainDisplayID()).height
+        if Thread.isMainThread {
+            if let scr = nsScreen(for: displayID) {
+                let vis = scr.visibleFrame
+                let qTopY = primaryH - vis.maxY
+                return CGRect(x: vis.minX, y: qTopY, width: vis.width, height: vis.height)
+            }
+        } else {
+            var computed: CGRect? = nil
+            DispatchQueue.main.sync {
+                if let scr = nsScreen(for: displayID) {
+                    let vis = scr.visibleFrame
+                    let qTopY = primaryH - vis.maxY
+                    computed = CGRect(x: vis.minX, y: qTopY, width: vis.width, height: vis.height)
+                }
+            }
+            if let c = computed { return c }
+        }
+        return CGRect(x: fullQ.minX, y: fullQ.minY + 28, width: fullQ.width, height: max(200, fullQ.height - 68))
+    }
+
+    static func normalize(point: CGPoint, in displayBounds: CGRect) -> (Int, Int) {
+        let w = max(1.0, Double(displayBounds.width))
+        let h = max(1.0, Double(displayBounds.height))
+        let nx = max(0, min(999, Int(((Double(point.x - displayBounds.minX)) / w) * 1000.0)))
+        let ny = max(0, min(999, Int(((Double(point.y - displayBounds.minY)) / h) * 1000.0)))
+        return (nx, ny)
+    }
+
+    /// Scale-adaptive magnetic snap radius: tight on tiny 720p monitors (`36pt`), balanced on 1080p/1440p (`54pt`), generous on 4K TVs (`76pt`).
+    static func adaptiveSnapRadius(for displayBounds: CGRect) -> CGFloat {
+        return max(36.0, min(78.0, displayBounds.width * 0.028))
+    }
+}
+
 /// 5-State Deterministic macOS Application & Window Lifecycle Engine.
 /// Distinguishes between:
 /// - `NOT_RUNNING`: Process is not active.
@@ -64,11 +209,42 @@ final class WindowStateManager: @unchecked Sendable {
         }
     }
 
+    static let knownBrowserNamesLower: [String] = [
+        "comet", "google chrome", "safari", "arc", "brave browser", "microsoft edge", "firefox", "vivaldi", "opera", "zen"
+    ]
+
+    static func isBrowserQuery(_ q: String) -> Bool {
+        let low = q.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return low == "browser" || low == "the browser" || low == "web browser" || low == "chrome"
+            || knownBrowserNamesLower.contains(low)
+    }
+
+    /// Finds any currently running browser (preferring frontmost, then visible windows, then minimized).
+    func findAnyRunningBrowser() -> NSRunningApplication? {
+        let apps = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && !$0.isTerminated
+        }
+        let browsers = apps.filter { app in
+            guard let nm = app.localizedName?.lowercased() else { return false }
+            return Self.knownBrowserNamesLower.contains(nm)
+        }
+        if let front = browsers.first(where: { $0.isActive }) { return front }
+        let qMap = quartzOnScreenWindowsByPid()
+        if let vis = browsers.first(where: { !(qMap[$0.processIdentifier] ?? []).isEmpty && !$0.isHidden }) {
+            return vis
+        }
+        return browsers.first
+    }
+
     /// Finds a running regular application by exact name, fuzzy substring, or bundle identifier.
     func findRunningApp(named query: String) -> NSRunningApplication? {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !needle.isEmpty else { return nil }
-        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && !$0.isTerminated }
+
+        if needle == "browser" || needle == "the browser" || needle == "web browser" || needle == "auto_browser" {
+            return findAnyRunningBrowser()
+        }
 
         // 1. Exact localizedName match first (e.g. "Chrome" vs "Google Chrome")
         if let exact = apps.first(where: { $0.localizedName?.lowercased() == needle }) {
@@ -77,7 +253,12 @@ final class WindowStateManager: @unchecked Sendable {
         // 2. Common alias mapping
         let aliases: [String: [String]] = [
             "chrome": ["google chrome"],
-            "browser": ["google chrome", "safari", "arc", "brave browser", "firefox"],
+            "edge": ["microsoft edge"],
+            "brave": ["brave browser"],
+            "grokbot": ["grok bot"],
+            "grok": ["grok bot"],
+            "antigravity": ["antigravity"],
+            "anti-gravity": ["antigravity"],
             "code": ["visual studio code", "code"],
             "vscode": ["visual studio code"]
         ]
@@ -168,9 +349,14 @@ final class WindowStateManager: @unchecked Sendable {
             }
         }
 
-        if !usedAX {
+        // CRITICAL FIX for Steam / SDL / CEF / cross-platform apps:
+        // Many apps return `.success` with an empty `AXWindows` array (`summaries.isEmpty`) even while drawing real layer-0 Quartz windows!
+        // Always fall back to Quartz `CGWindowListCopyWindowInfo` whenever `summaries.isEmpty && !isHidden`!
+        if !usedAX || (summaries.isEmpty && !isHidden) {
             let qMap = quartzMap ?? quartzOnScreenWindowsByPid()
-            summaries = qMap[pid] ?? []
+            if let qWins = qMap[pid], !qWins.isEmpty {
+                summaries = qWins
+            }
         }
 
         let minCount = summaries.filter { $0.minimized }.count
@@ -294,7 +480,13 @@ final class WindowStateManager: @unchecked Sendable {
         var app = findRunningApp(named: appName)
         var launchedFresh = false
         if app == nil {
-            if act == "minimize" || act == "hide" || act == "close_window" || act == "close_tab" {
+            // Smart Browser Fallback: If user said "Minimize the browser" and model guessed "Google Chrome" while "Comet" or "Safari"
+            // is the actual running browser, resolve immediately to the running browser on Try #1 instead of failing!
+            if ["minimize", "hide", "close_window", "close_tab"].contains(act),
+               Self.isBrowserQuery(appName),
+               let activeBrowser = findAnyRunningBrowser() {
+                app = activeBrowser
+            } else if act == "minimize" || act == "hide" || act == "close_window" || act == "close_tab" {
                 return [
                     "success": false,
                     "action": act,
@@ -302,37 +494,38 @@ final class WindowStateManager: @unchecked Sendable {
                     "state": "NOT_RUNNING",
                     "error": "'\(appName)' is not currently running."
                 ]
-            }
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            proc.arguments = foreground ? ["-a", appName] : ["-g", "-a", appName]
-            do {
-                try proc.run()
-                proc.waitUntilExit()
-                if proc.terminationStatus != 0 {
+            } else {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                proc.arguments = foreground ? ["-a", appName] : ["-g", "-a", appName]
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    if proc.terminationStatus != 0 {
+                        return [
+                            "success": false,
+                            "action": act,
+                            "app_name": appName,
+                            "state": "NOT_RUNNING",
+                            "error": "Application '\(appName)' was not found on this Mac."
+                        ]
+                    }
+                } catch {
                     return [
                         "success": false,
                         "action": act,
                         "app_name": appName,
                         "state": "NOT_RUNNING",
-                        "error": "Application '\(appName)' was not found on this Mac."
+                        "error": error.localizedDescription
                     ]
                 }
-            } catch {
-                return [
-                    "success": false,
-                    "action": act,
-                    "app_name": appName,
-                    "state": "NOT_RUNNING",
-                    "error": error.localizedDescription
-                ]
-            }
-            for _ in 0..<24 {
-                usleep(75_000)
-                if let found = findRunningApp(named: appName) {
-                    app = found
-                    launchedFresh = true
-                    break
+                for _ in 0..<24 {
+                    usleep(50_000)
+                    if let found = findRunningApp(named: appName) {
+                        app = found
+                        launchedFresh = true
+                        break
+                    }
                 }
             }
         }
@@ -386,7 +579,19 @@ final class WindowStateManager: @unchecked Sendable {
             }
             let wins = axStandardWindows(axApp)
             if wins.isEmpty {
-                var res = snapshot(for: runningApp).toDict()
+                let curSnap = snapshot(for: runningApp)
+                if curSnap.visibleWindowCount > 0 {
+                    // Non-AX Quartz window (e.g. Steam / SDL): activate and send Cmd+M!
+                    _ = forceActivateApp(runningApp, axApp: axApp)
+                    _ = InputDriver.shared.pressHotkey("cmd+m")
+                    usleep(90_000)
+                    var res = snapshot(for: runningApp).toDict()
+                    res["success"] = true
+                    res["action"] = act
+                    res["message"] = "Minimized '\(realName)' window to the Dock."
+                    return res
+                }
+                var res = curSnap.toDict()
                 res["success"] = false
                 res["action"] = act
                 res["error"] = "'\(realName)' is running with 0 open windows (nothing to minimize)."
@@ -402,7 +607,7 @@ final class WindowStateManager: @unchecked Sendable {
                     break
                 }
             }
-            usleep(140_000)
+            usleep(60_000)
             var res = snapshot(for: runningApp).toDict()
             res["success"] = true
             res["action"] = act
@@ -534,40 +739,36 @@ final class WindowStateManager: @unchecked Sendable {
                     try? reopenProc.run()
                     reopenProc.waitUntilExit()
                 }
-                usleep(220_000)
+                for _ in 0..<7 {
+                    usleep(40_000)
+                    if snapshot(for: runningApp).visibleWindowCount > 0 { break }
+                }
 
-                // 2) If STILL 0 windows, explicitly create a new window via Menu Bar or Cmd+N!
+                // 2) If STILL 0 windows, force-activate app and explicitly create a new window via Menu Bar or Cmd+N!
                 if snapshot(for: runningApp).totalWindowCount == 0 {
-                    if foreground { runningApp.activate() }
-                    usleep(80_000)
+                    if foreground { _ = forceActivateApp(runningApp, axApp: axApp) }
+                    usleep(40_000)
                     createNewWindowForRunningApp(runningApp, realName: realName)
                     recoverySteps.append("created_missing_window")
-                    usleep(260_000)
+                    for _ in 0..<9 {
+                        usleep(45_000)
+                        if snapshot(for: runningApp).visibleWindowCount > 0 { break }
+                    }
                 } else {
                     recoverySteps.append("reopened_default_window")
                 }
             }
 
-            // Step D: Activate & Raise frontmost window
+            // Step D: Deterministic Split-View Focus Transfer & Window Raise (macOS 14-26 Tahoe safe!)
             if foreground {
-                runningApp.activate()
-                if let firstVisible = axStandardWindows(axApp).first(where: { !(axBool($0, kAXMinimizedAttribute as String) ?? false) }) {
-                    _ = AXUIElementPerformAction(firstVisible, kAXRaiseAction as CFString)
-                }
-                usleep(80_000)
+                _ = forceActivateApp(runningApp, axApp: axApp)
             }
 
-            // Step E: Resize / position window if `maximize` or `set_bounds` requested
+            // Step E: Resize / position window if `maximize` or `set_bounds` requested (works on ANY monitor size or second TV!)
             if act == "maximize" || act == "set_bounds" {
-                let targetRect: CGRect = {
-                    if let b = bounds { return b }
-                    let main = NSScreen.main
-                    let full = main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
-                    let vis = main?.visibleFrame ?? full
-                    // Convert AppKit bottom-left visibleFrame Y into Quartz/AX top-left Y!
-                    let topY = full.maxY - vis.maxY
-                    return CGRect(x: vis.minX, y: topY, width: vis.width, height: vis.height)
-                }()
+                let dispID = DisplayGeometry.activeTargetDisplayID(forApp: runningApp)
+                DisplayGeometry.recordCapturedDisplay(dispID)
+                let targetRect: CGRect = bounds ?? DisplayGeometry.quartzVisibleBounds(for: dispID)
 
                 let unmin = axStandardWindows(axApp).filter { !(axBool($0, kAXMinimizedAttribute as String) ?? false) }
                 // When tiling/positioning an app that also has an auxiliary picker window (e.g. "Who's using Chrome?"),
@@ -594,7 +795,7 @@ final class WindowStateManager: @unchecked Sendable {
                         _ = AXUIElementSetAttributeValue(targetWin, kAXPositionAttribute as CFString, posVal)
                     }
                     recoverySteps.append(act == "maximize" ? "maximized_frame" : "positioned_frame")
-                    usleep(80_000)
+                    usleep(30_000)
                 }
             }
 
@@ -612,6 +813,54 @@ final class WindowStateManager: @unchecked Sendable {
                 : "'\(realName)' is running (\(postSnap.state)) but still reports 0 visible windows."
             return res
         }
+    }
+
+    /// Deterministically transfers macOS keyboard & frontmost window focus even in 50/50 split-view on macOS 14-26 (Tahoe),
+    /// where cooperative `NSRunningApplication.activate()` alone silently fails to pull focus out of an active Electron input box!
+    @discardableResult
+    func forceActivateApp(_ app: NSRunningApplication, axApp: AXUIElement? = nil) -> Bool {
+        let targetPid = app.processIdentifier
+        if app.isHidden {
+            _ = app.unhide()
+        }
+        let ax = axApp ?? AXUIElementCreateApplication(targetPid)
+        _ = AXUIElementSetAttributeValue(ax, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if let firstVisible = axStandardWindows(ax).first(where: { !(axBool($0, kAXMinimizedAttribute as String) ?? false) }) {
+            _ = AXUIElementPerformAction(firstVisible, kAXRaiseAction as CFString)
+            _ = AXUIElementSetAttributeValue(firstVisible, kAXMainAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementSetAttributeValue(firstVisible, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        }
+        _ = app.activate()
+
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPid {
+            return true
+        }
+        for _ in 0..<5 {
+            usleep(14_000)
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPid {
+                return true
+            }
+        }
+
+        // LaunchServices fallback (`open -a <bundle>`) when cooperative focus was blocked by another active text composer!
+        if let bundleURL = app.bundleURL {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            proc.arguments = [bundleURL.path]
+            try? proc.run()
+            proc.waitUntilExit()
+            for _ in 0..<6 {
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPid {
+                    if let firstVisible = axStandardWindows(ax).first(where: { !(axBool($0, kAXMinimizedAttribute as String) ?? false) }) {
+                        _ = AXUIElementPerformAction(firstVisible, kAXRaiseAction as CFString)
+                        _ = AXUIElementSetAttributeValue(firstVisible, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    }
+                    return true
+                }
+                usleep(15_000)
+            }
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPid
     }
 
     private func createNewWindowForRunningApp(_ app: NSRunningApplication, realName: String) {

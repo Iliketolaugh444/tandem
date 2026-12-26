@@ -46,6 +46,7 @@ class FastReflexRouter:
         self.confirm_before_send: bool = True
         self.enforce_draft_gate_in_test: bool = False
         self._pending_draft_context: dict[str, Any] | None = None
+        self._last_toggle_click: tuple[str, str, float] | None = None
 
     async def _record_teach_step(self, step: dict[str, Any]) -> None:
         """When TEACH workflow recording is armed, appends programmatic voice/co-pilot steps
@@ -202,9 +203,7 @@ class FastReflexRouter:
         }
         if modifiers:
             click_params["modifiers"] = modifiers
-        primed = await self._prime_click_verification()
         res = await self.bridge.call("click_point", click_params)
-        verify_info = await self._measure_post_click_change(primed)
         await self._record_teach_step({
             "op": "click_point",
             "x": int(x),
@@ -215,7 +214,12 @@ class FastReflexRouter:
         })
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         await self.bridge.call("set_modes", {"latency_ms": elapsed_ms})
-        return {**res, **verify_info, "latency_ms": elapsed_ms}
+        return {**res, "latency_ms": elapsed_ms}
+
+    @staticmethod
+    def _is_popup_toggle_label(label: str) -> bool:
+        low = label.strip().lower()
+        return any(k in low for k in ("account menu", "profile", "more actions", "menu", "options", "avatar"))
 
     async def click_element_by_text(
         self,
@@ -225,7 +229,7 @@ class FastReflexRouter:
         role_filter: str = "",
     ) -> dict[str, Any]:
         """`<35ms` Zero-Miss Semantic Target Clicker across ANY browser (`Comet`, `Chrome`, `Safari`, `Edge`, `Brave`, `Arc`)
-        or native macOS app! Searches up to 14,000 live `AXWebArea` & window nodes for `target_text` (disambiguated by
+        or native macOS app! Searches up to 25,000 live `AXWebArea` & window nodes for `target_text` (disambiguated by
         Euclidean proximity to `near_text`, e.g. `target_text='Follow', near_text='@alex_dev'`) and clicks its exact center!"""
         t0 = time.perf_counter()
         verdict = SafetyGuard.evaluate_ui_interaction(target_text)
@@ -233,54 +237,88 @@ class FastReflexRouter:
         if not ok_confirm:
             return {"success": False, "error": block_msg}
 
+        explicit_app_given = bool(app_name.strip() and app_name.strip().lower() not in ("auto", "current", "active"))
         eff_app = self.workspace.effective_app(app_name)
         is_browser_target = eff_app.lower() in ("", "auto", "browser", "auto_browser") or self.workspace.is_browser_name(eff_app)
         use_hw = self.control_mode == "full" or is_browser_target
-        primed = await self._prime_click_verification()
+
+        # Guard against clicking a popup menu toggle button (e.g. YouTube 'Account menu') TWICE in <2.4s, which closes the menu it just opened!
+        clean_target = target_text.strip()
+        if self._is_popup_toggle_label(clean_target) and self._last_toggle_click is not None:
+            prev_app, prev_lbl, prev_ts = self._last_toggle_click
+            if prev_lbl == clean_target.lower() and (time.monotonic() - prev_ts) < 2.4 and (not eff_app or prev_app == eff_app.lower()):
+                return {
+                    "success": True,
+                    "already_toggled_open": True,
+                    "matched_label": clean_target,
+                    "app_name": eff_app,
+                    "message": f"'{clean_target}' was just clicked open (<2s ago) — click the desired menu item inside the open dropdown now instead of toggling it closed!",
+                }
 
         # ALWAYS DEFAULT TO BROWSER MCP when clicking inside any browser (when `tandem-browser` is enabled)!
-        # Gives automatic `AXWebArea` webpage-only scoping, `@handle` disambiguation, scroll recovery, and live button listings!
         if is_browser_target and self.mcp_hub.is_server_enabled("tandem-browser"):
             browser_override = eff_app if self.workspace.is_browser_name(eff_app) else ""
             res = await self.mcp_hub.browser_ctrl.click(
-                target_text=target_text.strip(),
+                target_text=clean_target,
                 near_text=near_text.strip(),
                 role_filter=role_filter.strip(),
                 browser=browser_override,
             )
+            # Split-View Cross-Pane Fallback: if `app_name` wasn't explicitly specified and the pinned browser didn't have `target_text`,
+            # check other visible split-screen windows (e.g. Antigravity or Grok Bot on the other half of the monitor)!
+            if not res.get("success") and not explicit_app_given:
+                cross_res = await self.bridge.call(
+                    "click_by_text",
+                    {
+                        "target_text": clean_target,
+                        "near_text": near_text.strip(),
+                        "app_name": eff_app,
+                        "role_filter": role_filter.strip(),
+                        "hardware_click": True,
+                        "web_content_only": False,
+                        "allow_cross_app": True,
+                    },
+                )
+                if cross_res.get("success"):
+                    res = cross_res
         else:
             res = await self.bridge.call(
                 "click_by_text",
                 {
-                    "target_text": target_text.strip(),
+                    "target_text": clean_target,
                     "near_text": near_text.strip(),
                     "app_name": eff_app,
                     "role_filter": role_filter.strip(),
                     "hardware_click": use_hw,
                     "web_content_only": is_browser_target,
+                    "allow_cross_app": not explicit_app_given,
                 },
             )
-        # Fallback: if clicking an item from a previously scanned multi-scroll list (e.g. item #18 in Trending)
-        # that is currently scrolled off-viewport, check `TaskEngine.last_harvested_items` for its permalink or viewport!
+
+        # Fallback: if clicking an item from a previously scanned multi-scroll list that is currently scrolled off-viewport
         if not res.get("success") and self.task_engine_ref is not None:
-            cached_hit = await self.task_engine_ref.try_open_cached_list_item(target_text.strip(), app_name=eff_app)
+            cached_hit = await self.task_engine_ref.try_open_cached_list_item(clean_target, app_name=eff_app)
             if cached_hit.get("success"):
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
                 await self.bridge.call("set_modes", {"latency_ms": elapsed_ms})
                 return {**cached_hit, "latency_ms": elapsed_ms}
 
-        verify_info = await self._measure_post_click_change(primed) if res.get("success") else {"verified_screen_change": False}
         if res.get("success"):
+            actual_app = str(res.get("app_name") or eff_app).strip()
+            if actual_app and (explicit_app_given or res.get("cross_pane_switched")):
+                await self.workspace.pin_app(actual_app)
+            if self._is_popup_toggle_label(clean_target):
+                self._last_toggle_click = (actual_app.lower(), clean_target.lower(), time.monotonic())
             await self._record_teach_step({
                 "op": "click_text",
-                "target_text": target_text.strip(),
+                "target_text": clean_target,
                 "near_text": near_text.strip(),
-                "app_name": str(res.get("app_name") or eff_app),
-                "label": f"Click '{target_text.strip()}'",
+                "app_name": actual_app,
+                "label": f"Click '{clean_target}'",
             })
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         await self.bridge.call("set_modes", {"latency_ms": elapsed_ms})
-        return {**res, **verify_info, "latency_ms": elapsed_ms}
+        return {**res, "latency_ms": elapsed_ms}
 
     async def browser_mcp_action(
         self,
@@ -294,6 +332,18 @@ class FastReflexRouter:
         across Google Chrome, Comet, Safari, Microsoft Edge, Brave, and Arc."""
         act = action.strip().lower()
         eff_browser = self.workspace.effective_browser(browser)
+        # Sync sticky working-app lock whenever an explicit browser (e.g. 'Comet' in right 50% split view!) is targeted!
+        if browser.strip() and browser.strip().lower() != "auto":
+            await self.workspace.pin_app(eff_browser)
+        if act == "click" and self._is_popup_toggle_label(target_or_url) and self._last_toggle_click is not None:
+            prev_app, prev_lbl, prev_ts = self._last_toggle_click
+            if prev_lbl == target_or_url.strip().lower() and (time.monotonic() - prev_ts) < 2.4:
+                return {
+                    "success": True,
+                    "already_toggled_open": True,
+                    "matched_label": target_or_url.strip(),
+                    "message": f"'{target_or_url.strip()}' menu was ALREADY clicked open (<2s ago) — click the item inside it now instead of closing it!",
+                }
         if act in ("set_browser", "set_target", "switch_browser", "connect"):
             chosen = target_or_url or browser or "Google Chrome"
             await self.workspace.pin_app(chosen)
@@ -787,7 +837,16 @@ class FastReflexRouter:
 
         # Unit-test / FakeBridge fast-path
         if type(self.bridge).__name__ != "BridgeClient":
-            out_txt = text if op != "edit" else text.replace(find_text, replace_with)
+            if op == "delete_after" and find_text:
+                idx = text.lower().find(find_text.lower())
+                out_txt = text[: idx + len(find_text)].rstrip(" ,;") if idx != -1 else text
+            elif op == "delete_before" and find_text:
+                idx = text.lower().find(find_text.lower())
+                out_txt = text[idx:] if idx != -1 else text
+            elif op == "edit":
+                out_txt = text.replace(find_text, replace_with)
+            else:
+                out_txt = text
             if staged_draft:
                 self._pending_draft_context = {"app_name": eff_app, "field_hint": field_hint, "text": out_txt}
             return {
@@ -865,16 +924,16 @@ class FastReflexRouter:
                     ),
                 }
 
-            if op in ("edit", "find_replace", "replace"):
+            if op in ("edit", "find_replace", "replace", "delete_after", "delete_before"):
                 if not find_text:
-                    return {"success": False, "error": "find_text is required for operation='edit'."}
+                    return {"success": False, "error": f"find_text is required for operation='{op}'."}
                 # Clear clipboard sentinel, copy active field text via Cmd+A -> Cmd+C
                 p_clr = await asyncio.create_subprocess_exec("/usr/bin/pbcopy", stdin=asyncio.subprocess.PIPE)
                 await p_clr.communicate(input=b"")
                 await self.bridge.call("press_hotkey", {"chord": "cmd+a"})
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.04)
                 await self.bridge.call("press_hotkey", {"chord": "cmd+c"})
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.06)
 
                 p_cur = await asyncio.create_subprocess_exec("/usr/bin/pbpaste", stdout=asyncio.subprocess.PIPE)
                 cur_bytes, _ = await p_cur.communicate()
@@ -882,33 +941,50 @@ class FastReflexRouter:
                 if not cur_text:
                     return {"success": False, "error": "Active input box appeared empty or not focused when attempting edit."}
 
-                if find_text in cur_text:
+                import re as _re
+                if op == "delete_after":
+                    m = _re.search(_re.escape(find_text.strip()), cur_text, _re.IGNORECASE)
+                    if not m:
+                        await self.bridge.call("press_hotkey", {"chord": "right"})
+                        return {"success": False, "current_field_text": cur_text, "error": f"Could not find '{find_text}' inside: \"{cur_text}\""}
+                    updated = cur_text[: m.end()].rstrip(" ,;")
+                elif op == "delete_before":
+                    m = _re.search(_re.escape(find_text.strip()), cur_text, _re.IGNORECASE)
+                    if not m:
+                        await self.bridge.call("press_hotkey", {"chord": "right"})
+                        return {"success": False, "current_field_text": cur_text, "error": f"Could not find '{find_text}' inside: \"{cur_text}\""}
+                    updated = cur_text[m.start() :].lstrip()
+                elif find_text in cur_text:
                     updated = cur_text.replace(find_text, replace_with, 1)
                 else:
-                    import re as _re
                     pat = _re.compile(_re.escape(find_text), _re.IGNORECASE)
-                    if not pat.search(cur_text):
-                        # Collapse selection back to end of line without modifying text
-                        await self.bridge.call("press_hotkey", {"chord": "right"})
-                        return {
-                            "success": False,
-                            "current_field_text": cur_text,
-                            "error": f"Could not find '{find_text}' inside current field text: \"{cur_text}\"",
-                        }
-                    updated = pat.sub(replace_with, cur_text, count=1)
+                    if pat.search(cur_text):
+                        updated = pat.sub(replace_with, cur_text, count=1)
+                    else:
+                        # Punctuation- & whitespace-tolerant fuzzy span match (so '.' vs ',' never breaks voice edits!)
+                        words = [_re.escape(w) for w in _re.findall(r"[A-Za-z0-9']+", find_text)]
+                        fuzzy_pat = _re.compile(r"[^\w']*".join(words) + r"[.,!?;:]*", _re.IGNORECASE) if words else None
+                        if fuzzy_pat is None or not fuzzy_pat.search(cur_text):
+                            await self.bridge.call("press_hotkey", {"chord": "right"})
+                            return {
+                                "success": False,
+                                "current_field_text": cur_text,
+                                "error": f"Could not find '{find_text}' inside current field text: \"{cur_text}\"",
+                            }
+                        updated = fuzzy_pat.sub(replace_with, cur_text, count=1)
 
                 pw = await asyncio.create_subprocess_exec("/usr/bin/pbcopy", stdin=asyncio.subprocess.PIPE)
                 await pw.communicate(input=updated.encode("utf-8"))
-                await asyncio.sleep(0.03)
+                await asyncio.sleep(0.02)
                 await self.bridge.call("press_hotkey", {"chord": "cmd+v"})
-                await asyncio.sleep(0.12)
+                await asyncio.sleep(0.08)
                 if allow_submit:
                     await self.bridge.call("press_hotkey", {"chord": "return"})
                 else:
                     self._pending_draft_context = {"app_name": eff_app, "field_hint": field_hint, "text": updated}
                 return {
                     "success": True,
-                    "operation": "edit",
+                    "operation": op,
                     "previous_text": cur_text,
                     "resulting_text": updated,
                     "submitted": allow_submit,
@@ -2024,14 +2100,16 @@ class FastReflexRouter:
         second_app_name: str = "",
     ) -> dict[str, Any]:
         """Snaps an app window (`left_half`, `right_half`, `top_half`, `bottom_half`, `center`)
-        or tiles two apps side-by-side (`layout='side_by_side'`) across the active monitor in <100ms!"""
+        or tiles two apps side-by-side (`layout='side_by_side'`) across ANY monitor size or second TV in <80ms!"""
         status = await self.bridge.call("get_status")
         sw = int(status.get("screen_width") or 1920)
         sh = int(status.get("screen_height") or 1080)
-        top_bar = 25
-        usable_h = max(400, sh - 95)
-        half_w = sw // 2
-        half_h = usable_h // 2
+        vx = int(status.get("visible_x") if "visible_x" in status else 0)
+        vy = int(status.get("visible_y") if "visible_y" in status else 25)
+        vw = int(status.get("visible_width") or sw)
+        vh = int(status.get("visible_height") or max(400, sh - 95))
+        half_w = vw // 2
+        half_h = vh // 2
 
         async def _place(app: str, x: int, y: int, w: int, h: int) -> dict[str, Any]:
             clean = app.replace('"', "").strip()
@@ -2069,21 +2147,20 @@ class FastReflexRouter:
 
         lay = layout.lower().strip()
         if second_app_name.strip() or lay in ("side_by_side", "split", "tile"):
-            r1 = await _place(app_name, 0, top_bar, half_w, usable_h)
-            r2 = await _place(second_app_name or "Finder", half_w, top_bar, sw - half_w, usable_h)
+            r1 = await _place(app_name, vx, vy, half_w, vh)
+            r2 = await _place(second_app_name or "Finder", vx + half_w, vy, vw - half_w, vh)
             sec = second_app_name.strip() or "Finder"
-            # Pin whichever tiled app is the user's primary target (preferring non-Tandem/non-Antigravity app when tiling side-by-side)
             pin_choice = sec if app_name.strip().lower() in ("antigravity", "tandem") else app_name
             await self.workspace.pin_app(pin_choice)
             return {"success": True, "left": r1.get("output"), "right": r2.get("output"), "pinned_app": self.workspace.pinned_app}
 
         coords = {
-            "left_half": (0, top_bar, half_w, usable_h),
-            "right_half": (half_w, top_bar, sw - half_w, usable_h),
-            "top_half": (0, top_bar, sw, half_h),
-            "bottom_half": (0, top_bar + half_h, sw, usable_h - half_h),
-            "center": (int(sw * 0.12), top_bar + 30, int(sw * 0.76), int(usable_h * 0.86)),
-        }.get(lay, (0, top_bar, half_w, usable_h))
+            "left_half": (vx, vy, half_w, vh),
+            "right_half": (vx + half_w, vy, vw - half_w, vh),
+            "top_half": (vx, vy, vw, half_h),
+            "bottom_half": (vx, vy + half_h, vw, vh - half_h),
+            "center": (vx + int(vw * 0.12), vy + int(vh * 0.05), int(vw * 0.76), int(vh * 0.88)),
+        }.get(lay, (vx, vy, half_w, vh))
 
         res = await _place(app_name, *coords)
         if app_name.strip().lower() not in ("antigravity", "tandem"):

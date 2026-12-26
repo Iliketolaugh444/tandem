@@ -74,11 +74,9 @@ final class InputDriver: @unchecked Sendable {
                     return // Our own synthetic cursor move / drag
                 }
             }
-            let currentLoc = NSEvent.mouseLocation
             if let lastSynth = self.lastSyntheticMousePoint {
-                let screenH = NSScreen.main?.frame.height ?? 1080
-                let flippedY = screenH - currentLoc.y
-                let dist = hypot(currentLoc.x - lastSynth.x, flippedY - lastSynth.y)
+                let currentQuartz = event.cgEvent?.location ?? CGEvent(source: nil)?.location ?? lastSynth
+                let dist = hypot(currentQuartz.x - lastSynth.x, currentQuartz.y - lastSynth.y)
                 if dist < 180 { return }
             }
             // Yield active cursor move cleanly WITHOUT emitting `emergency_kill` (voice session stays connected!)
@@ -216,19 +214,32 @@ final class InputDriver: @unchecked Sendable {
         }
     }
 
-    // MARK: - Coordinate Denormalization (0..999 Gemini Grid -> Screen Points)
+    // MARK: - Coordinate Denormalization (0..999 Gemini Grid -> Any Monitor/TV Quartz Screen Points)
 
     func denormalizePoint(x: Double, y: Double, normalized: Bool) -> CGPoint {
-        let screen = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
         if normalized {
+            let dispBounds = DisplayGeometry.quartzBounds(for: DisplayGeometry.lastCapturedOrActiveDisplayID())
             let clampedX = max(0.0, min(999.0, x))
             let clampedY = max(0.0, min(999.0, y))
             return CGPoint(
-                x: (clampedX / 1000.0) * Double(screen.width),
-                y: (clampedY / 1000.0) * Double(screen.height)
+                x: Double(dispBounds.minX) + (clampedX / 1000.0) * Double(dispBounds.width),
+                y: Double(dispBounds.minY) + (clampedY / 1000.0) * Double(dispBounds.height)
             )
         }
         return CGPoint(x: x, y: y)
+    }
+
+    func denormalizeSize(width: Double, height: Double, normalized: Bool) -> CGPoint {
+        if normalized {
+            let dispBounds = DisplayGeometry.quartzBounds(for: DisplayGeometry.lastCapturedOrActiveDisplayID())
+            let clampedW = max(1.0, min(1000.0, width))
+            let clampedH = max(1.0, min(1000.0, height))
+            return CGPoint(
+                x: (clampedW / 1000.0) * Double(dispBounds.width),
+                y: (clampedH / 1000.0) * Double(dispBounds.height)
+            )
+        }
+        return CGPoint(x: width, y: height)
     }
 
     // MARK: - Full Takeover Physical Cursor, Drag/Orbit, Hover & Keyboard Actions
@@ -321,7 +332,9 @@ final class InputDriver: @unchecked Sendable {
         var targetPt = point
         var snapNote = ""
         if allowMagneticSnap && button.lowercased() == "left" && modifiers.isEmpty {
-            let (snapped, snappedTitle, snappedRect) = AccessibilityMapper.shared.magneticSnap(point: point, labelHint: labelHint)
+            let dispBounds = DisplayGeometry.quartzBounds(for: DisplayGeometry.displayID(containing: point))
+            let adaptiveRadius = DisplayGeometry.adaptiveSnapRadius(for: dispBounds)
+            let (snapped, snappedTitle, snappedRect) = AccessibilityMapper.shared.magneticSnap(point: point, labelHint: labelHint, maxRadius: adaptiveRadius)
             let shift = hypot(snapped.x - point.x, snapped.y - point.y)
             if let sTitle = snappedTitle, shift >= 1.5 {
                 targetPt = snapped
