@@ -106,34 +106,40 @@ struct ControlDeckView: View {
                 Text("LIVE: \(state.activeLiveModel) • NAV: \(state.activeNavigatorModel) • MCP: \(state.activeMCPSummary) • VOICE: \(voiceText)")
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(HackerTheme.textSecondary)
+                    .lineLimit(1)
             }
+            .layoutPriority(1)
 
             Spacer(minLength: 6)
 
-            // Live Efficiency Metrics (Auto-hides cleanly via ViewThatFits when window is resized narrower!)
+            // Live Efficiency Metrics (Gracefully scales 4 -> 2 -> 0 via ViewThatFits so header buttons NEVER wrap!)
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
+                HStack(spacing: 8) {
                     metricBadge(label: "FRAMES SENT", value: "\(state.framesCaptured)", color: HackerTheme.electricCyan)
                     metricBadge(label: "DIFF SKIPPED", value: "\(state.framesSkippedByDiff)", color: HackerTheme.neonEmerald)
                     metricBadge(label: "TOKENS SAVED", value: "~\(state.estimatedTokensSaved)", color: HackerTheme.cyberViolet)
                     metricBadge(label: "OVERRIDES", value: "\(state.humanOverridesCount)", color: HackerTheme.warningAmber)
                 }
+                HStack(spacing: 8) {
+                    metricBadge(label: "DIFF SKIPPED", value: "\(state.framesSkippedByDiff)", color: HackerTheme.neonEmerald)
+                    metricBadge(label: "TOKENS SAVED", value: "~\(state.estimatedTokensSaved)", color: HackerTheme.cyberViolet)
+                }
                 EmptyView()
             }
 
             // One-Click GUI Engine Lifecycle Controls (No Terminal Required!) + HUD Demo
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if state.pythonCoreConnected || state.managedEngineRunning {
                     Button {
                         CoreProcessManager.shared.stopEngine()
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             Image(systemName: "stop.fill")
-                            Text("STOP ENGINE")
+                            Text("STOP")
                                 .font(.system(size: 11, weight: .heavy, design: .monospaced))
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
                         .background(RoundedRectangle(cornerRadius: 8).fill(HackerTheme.dangerCrimson.opacity(0.22)))
                         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(HackerTheme.dangerCrimson, lineWidth: 1.2))
                         .foregroundStyle(HackerTheme.textPrimary)
@@ -228,10 +234,9 @@ struct ControlDeckView: View {
                 Button {
                     showBrainSheet = true
                 } label: {
-                    let hasVault = !state.linkedObsidianVaultName.isEmpty || LocalBrainStore.discoverObsidianVault() != nil
                     HStack(spacing: 5) {
                         Image(systemName: "brain.head.profile")
-                        Text(hasVault ? "BRAIN+VAULT" : "BRAIN")
+                        Text("BRAIN")
                             .font(.system(size: 11, weight: .heavy, design: .monospaced))
                     }
                     .padding(.horizontal, 10)
@@ -276,6 +281,8 @@ struct ControlDeckView: View {
                 }
                 .buttonStyle(.plain)
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(3)
         }
         .hackerCard(accent: HackerTheme.neonEmerald, glow: 0.16)
     }
