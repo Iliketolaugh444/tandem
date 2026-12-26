@@ -2,7 +2,7 @@
 
 > **Talk to your Mac out loud while AI sees your live screen and drives your apps, browsers, and creative tools 100% hands-free — Bring-Your-Own-Key, zero idle token burn (`0 tokens/min` when quiet), built natively for Apple Silicon.**
 
-[![Download macOS ZIP](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20macOS%20ZIP-v1.0.2-00FF9D?style=flat-square)](https://github.com/Iliketolaugh444/tandem/releases/latest/download/Tandem-v1.0.2-macOS-AppleSilicon.zip)
+[![Download macOS ZIP](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20macOS%20ZIP-v1.0.3-00FF9D?style=flat-square)](https://github.com/Iliketolaugh444/tandem/releases/latest/download/Tandem-v1.0.3-macOS-AppleSilicon.zip)
 [![Platform](https://img.shields.io/badge/macOS-14%2B%20(Apple%20Silicon%20M1--M4)-22D3EE?style=flat-square)](#1-quick-install--setup-macos-14--apple-silicon)
 [![License: MIT](https://img.shields.io/badge/License-MIT-9D4EDD?style=flat-square)](LICENSE)
 [![Feedback Welcome](https://img.shields.io/badge/Feedback%20%26%20Ideas-Welcome!-00E5FF?style=flat-square)](https://github.com/Iliketolaugh444/tandem/issues)
@@ -42,7 +42,7 @@
 * **Python `3.11+`** (e.g. `brew install python@3.12` if not already installed).
 
 ### Option A — 1-Click `.zip` Download & Double-Click Installer *(Easiest — No Terminal Commands Needed!)*
-1. Click **[⬇️ Download `Tandem-v1.0.2-macOS-AppleSilicon.zip`](https://github.com/Iliketolaugh444/tandem/releases/latest/download/Tandem-v1.0.2-macOS-AppleSilicon.zip)** and double-click the `.zip` file to extract the **`Tandem-v1.0.2`** folder (move the folder wherever you'd like to keep Tandem, such as `~/Applications` or `~/Documents`).
+1. Click **[⬇️ Download `Tandem-v1.0.3-macOS-AppleSilicon.zip`](https://github.com/Iliketolaugh444/tandem/releases/latest/download/Tandem-v1.0.3-macOS-AppleSilicon.zip)** and double-click the `.zip` file to extract the **`Tandem-v1.0.3`** folder (move the folder wherever you'd like to keep Tandem, such as `~/Applications` or `~/Documents`).
 2. Open the folder, **Right-Click `Install Tandem.command` → click `Open`** *(using Right-Click → Open on the first run tells macOS Gatekeeper you trust this open-source installer)*.
 3. Sit back for ~60 seconds while it sets up the local environment, compiles `dist/Tandem.app` natively for your Apple Silicon chip, and **opens `Tandem.app` on your screen automatically!**
 
@@ -137,7 +137,7 @@ The top telemetry header (**`LIVE • NAV • MCP • VOICE`**) automatically de
 | **Anthropic Claude** | `sk-ant-...` | Console command control, Claude Sonnet desktop planning, and macOS System TTS. |
 | **xAI Grok** | `xai-...` | Console command control, Grok planner routing, and macOS System TTS. |
 | **OpenRouter** | `sk-or-...` | Console command control across OpenRouter models + macOS System TTS. |
-| **Local Apple Silicon (Ollama)** | `ollama:qwen2.5vl:7b` | **100% Free Offline Local M4/M1-M3 Execution** via local [Ollama](https://ollama.com/) (`0` cloud API cost). |
+| **Local Apple Silicon (Ollama)** | `ollama:qwen3-vl:8b-instruct` *(or `ollama:auto`)* | **100% Free Offline Local M4/M1-M3 Execution** via local [Ollama](https://ollama.com/) (`0` cloud API cost — also auto-links as a `$0` hybrid failover brain alongside Free-Tier Gemini keys!). |
 
 ---
 

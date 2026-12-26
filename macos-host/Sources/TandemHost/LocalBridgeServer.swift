@@ -577,6 +577,7 @@ final class LocalBridgeServer: @unchecked Sendable {
             let action = params["action"] as? String ?? "open_or_focus"
             let fg = params["foreground"] as? Bool ?? true
             let forceQuit = params["force"] as? Bool ?? false
+            let winTitle = params["window_title"] as? String ?? ""
             var rect: CGRect? = nil
             if let bx = params["x"] as? Double,
                let by = params["y"] as? Double,
@@ -589,7 +590,8 @@ final class LocalBridgeServer: @unchecked Sendable {
                 action: action,
                 foreground: fg,
                 bounds: rect,
-                forceQuit: forceQuit
+                forceQuit: forceQuit,
+                windowTitle: winTitle
             )
             let logMsg = (res["message"] as? String) ?? (res["error"] as? String) ?? "\(action) \(appName)"
             await MainActor.run { AppState.shared.log(.reflex, logMsg) }
@@ -639,8 +641,9 @@ final class LocalBridgeServer: @unchecked Sendable {
             let name = params["name"] as? String ?? "Finder"
             let fg = params["foreground"] as? Bool ?? true
             let launchIfMissing = params["launch_if_missing"] as? Bool ?? true
+            let winTitle = params["window_title"] as? String ?? ""
             if fg && launchIfMissing {
-                let res = WindowStateManager.shared.manageAppWindow(appName: name, action: "open_or_focus", foreground: true)
+                let res = WindowStateManager.shared.manageAppWindow(appName: name, action: "open_or_focus", foreground: true, windowTitle: winTitle)
                 let msg = (res["message"] as? String) ?? "Focused \(name)"
                 await MainActor.run { AppState.shared.log(.reflex, msg) }
                 return res

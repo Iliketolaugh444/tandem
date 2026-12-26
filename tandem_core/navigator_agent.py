@@ -22,6 +22,7 @@ from .web_lookup import lookup_youtube_videos, search_web_zero_quota
 
 
 NAVIGATOR_MODEL_PRIORITY = [
+    "gemini-4-helium",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
 ]
@@ -175,7 +176,7 @@ class AutonomousNavigator:
             except Exception:
                 continue
 
-        self._resolved_planner_model = "gemini-4-hydrogen"
+        self._resolved_planner_model = "gemini-4-helium"
         return self._resolved_planner_model
 
     async def _capture_som_observation(self, app_hint: str = "") -> tuple[bytes | None, str, dict[str, dict[str, Any]]]:
@@ -369,14 +370,14 @@ class AutonomousNavigator:
                     plan = r.parsed_json
                     planner_model = f"{prov}:{p_model}"
                 else:
-                    alt_model = "gemini-3.8-flash" if planner_model != "gemini-3.8-flash" else "gemini-4-hydrogen"
+                    alt_model = "gemini-4-helium" if planner_model != "gemini-4-helium" else "gemini-4-hydrogen"
                     for attempt_idx, (try_model, delay_s) in enumerate(
-                        ((planner_model, 0.0), (alt_model, 0.30), (planner_model, 0.75)),
+                        ((planner_model, 0.0), (alt_model, 0.20)),
                         start=1,
                     ):
                         if delay_s > 0:
                             if tid and self.task_engine is not None:
-                                await self.task_engine.update_task(tid, step_num, f"Planner retry ({attempt_idx}/3) on {try_model}...")
+                                await self.task_engine.update_task(tid, step_num, f"Planner retry ({attempt_idx}/2) on {try_model}...")
                             await asyncio.sleep(delay_s)
                         try:
                             resp = await asyncio.wait_for(
@@ -386,10 +387,10 @@ class AutonomousNavigator:
                                     config=types.GenerateContentConfig(
                                         system_instruction=NAVIGATOR_SYSTEM_PROMPT,
                                         response_mime_type="application/json",
-                                        temperature=0.18 if attempt_idx == 1 else 0.30,
+                                        temperature=0.18 if attempt_idx == 1 else 0.28,
                                     ),
                                 ),
-                                timeout=6.5,
+                                timeout=4.2,
                             )
                             raw_json = (resp.text or "{}").strip()
                             try:
@@ -403,13 +404,17 @@ class AutonomousNavigator:
                             err_desc = f"{type(step_err).__name__}: {step_err}".strip(": ")
                             await self.bridge.call(
                                 "append_log",
-                                {"category": "AGY", "message": f"Step {step_num} attempt {attempt_idx}/3 ({try_model}): {err_desc[:76]}"},
+                                {"category": "AGY", "message": f"Step {step_num} attempt {attempt_idx}/2 ({try_model}): {err_desc[:76]}"},
                             )
 
-                    # Optional failover to secondary configured provider (OpenAI / Anthropic / xAI / Ollama) if Gemini endpoints timed out!
+                    # Automatic $0 Local M4 Ollama (or configured secondary BYOK) Failover whenever cloud endpoints return 429/timeout!
                     if plan is None and sec_provider is not None:
                         prov, p_key, p_model = sec_provider
                         try:
+                            await self.bridge.call(
+                                "append_log",
+                                {"category": "AGY", "message": f"Cloud quota/timeout -> failing over to local/secondary brain [{prov}:{p_model}]..."},
+                            )
                             r = await self.provider_harness.generate_json(
                                 provider=prov,
                                 api_key=p_key,
@@ -417,8 +422,8 @@ class AutonomousNavigator:
                                 prompt=prompt_text,
                                 system_instruction=NAVIGATOR_SYSTEM_PROMPT,
                                 image_jpeg=annotated_jpeg,
-                                temperature=0.2,
-                                timeout=7.0,
+                                temperature=0.15,
+                                timeout=22.0 if prov == "ollama" else 7.0,
                             )
                             plan = r.parsed_json
                             planner_model = f"{prov}:{p_model}"

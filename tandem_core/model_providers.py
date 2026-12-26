@@ -49,11 +49,34 @@ SUPPORTED_PROVIDERS: dict[str, dict[str, str]] = {
     },
     "ollama": {
         "env_var": "TANDEM_OLLAMA_MODEL",
-        "default_model": "qwen2.5vl:7b",
+        "default_model": "qwen3-vl:8b-instruct",
         "endpoint": "http://127.0.0.1:11434/api/chat",
         "capabilities": "100% Free Local Apple Silicon (M4) On-Device Vision & JSON Planner",
     },
 }
+
+
+def discover_local_ollama_vision_model(timeout: float = 0.35) -> str:
+    """Auto-discovers the best installed local Apple Silicon Ollama vision/GUI model on `127.0.0.1:11434`
+    (preferring `qwen3-vl:8b-instruct` > `qwen3-vl` > `qwen2.5vl` > `gemma3` > `llama3.2-vision`)."""
+    explicit = os.environ.get("TANDEM_OLLAMA_MODEL", "").strip()
+    if explicit and explicit.lower() != "auto":
+        return explicit
+    tags_url = os.environ.get("TANDEM_OLLAMA_TAGS_URL", "http://127.0.0.1:11434/api/tags").strip()
+    try:
+        with urllib.request.urlopen(tags_url, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", errors="replace"))
+            names = [str(m.get("name", "")).strip() for m in (data.get("models") or []) if m.get("name")]
+            if not names:
+                return ""
+            priority = ("qwen3-vl:8b-instruct", "qwen3-vl", "qwen2.5vl", "gemma3", "llama3.2-vision", "qwen")
+            for pref in priority:
+                for nm in names:
+                    if nm.lower() == pref or nm.lower().startswith(pref):
+                        return nm
+            return names[0]
+    except Exception:
+        return ""
 
 
 def detect_provider_from_api_key(api_key: str) -> str:
@@ -89,14 +112,22 @@ def describe_capabilities_for_key(api_key: str, live_model: str = "", voice_name
         }
     prov = detect_provider_from_api_key(clean)
     if prov == "gemini":
+        nav_base = os.environ.get("TANDEM_BUILDER_MODEL", "").strip() or "gemini-4-helium"
+        local_ollama = discover_local_ollama_vision_model()
+        nav_label = f"{nav_base} + M4({local_ollama})" if local_ollama else nav_base
         return {
             "provider": "GEMINI",
             "live_model": live_model or "gemini-4-live",
-            "navigator_model": os.environ.get("TANDEM_BUILDER_MODEL", "").strip() or "gemini-4-hydrogen",
+            "navigator_model": nav_label,
             "voice_display": f"{voice_name.upper()} (8 HD VOICES)",
         }
     if prov == "ollama":
-        m = clean.split(":", 1)[1].strip() or SUPPORTED_PROVIDERS["ollama"]["default_model"]
+        raw_m = clean.split(":", 1)[1].strip()
+        m = (
+            (discover_local_ollama_vision_model() or SUPPORTED_PROVIDERS["ollama"]["default_model"])
+            if (not raw_m or raw_m.lower() == "auto")
+            else raw_m
+        )
         return {
             "provider": "LOCAL OLLAMA",
             "live_model": "CONSOLE + M4 LOCAL",
@@ -204,7 +235,8 @@ class ModelProviderHarness:
                     bool(key) and detect_provider_from_api_key(key) == "gemini"
                 )
             elif prov == "ollama":
-                configured = bool(os.environ.get("TANDEM_OLLAMA_MODEL", "").strip())
+                local_m = discover_local_ollama_vision_model()
+                configured = bool(local_m)
             else:
                 key = load_provider_key_from_keychain(prov)
                 if not key and self.primary_gemini_key and detect_provider_from_api_key(self.primary_gemini_key) == prov:
@@ -237,15 +269,23 @@ class ModelProviderHarness:
             if detected != "gemini":
                 raw_k = self.primary_gemini_key
                 if detected == "ollama":
-                    model = raw_k.split(":", 1)[1].strip() or SUPPORTED_PROVIDERS["ollama"]["default_model"]
+                    raw_m = raw_k.split(":", 1)[1].strip()
+                    model = (
+                        (discover_local_ollama_vision_model() or SUPPORTED_PROVIDERS["ollama"]["default_model"])
+                        if (not raw_m or raw_m.lower() == "auto")
+                        else raw_m
+                    )
                     return ("ollama", "", model)
                 model = os.environ.get(f"TANDEM_{detected.upper()}_MODEL", "").strip() or SUPPORTED_PROVIDERS[detected]["default_model"]
                 return (detected, raw_k, model)
 
-        # Also check if any secondary backup provider key is present in env/Keychain for 503 failover
-        for backup in ("xai", "openai", "anthropic", "openrouter", "ollama"):
+        # Prefer $0 local M4 Ollama first for automatic 429/503 failover whenever an active session key (e.g. Free-Tier Gemini)
+        # or explicit `TANDEM_OLLAMA_MODEL` is configured (keeps `api_key=""` unit tests deterministic & fast)!
+        for backup in ("ollama", "xai", "openai", "anthropic", "openrouter"):
             if backup == "ollama":
-                m = os.environ.get("TANDEM_OLLAMA_MODEL", "").strip()
+                if not (self.primary_gemini_key or os.environ.get("TANDEM_OLLAMA_MODEL", "").strip()):
+                    continue
+                m = discover_local_ollama_vision_model()
                 if m:
                     return ("ollama", "", m)
             else:

@@ -250,30 +250,102 @@ final class WindowStateManager: @unchecked Sendable {
         if let exact = apps.first(where: { $0.localizedName?.lowercased() == needle }) {
             return exact
         }
-        // 2. Common alias mapping
+        // 2. Common alias & frequent voice-STT phonetic mishear mapping
         let aliases: [String: [String]] = [
             "chrome": ["google chrome"],
             "edge": ["microsoft edge"],
             "brave": ["brave browser"],
             "grokbot": ["grok bot"],
             "grok": ["grok bot"],
+            "rockbot": ["grok bot"],
+            "rock bot": ["grok bot"],
+            "cockpit": ["grok bot"],
             "antigravity": ["antigravity"],
             "anti-gravity": ["antigravity"],
+            "it gravity": ["antigravity"],
+            "at the gravity": ["antigravity"],
+            "tandem control": ["tandem"],
+            "tandem control deck": ["tandem"],
+            "control deck": ["tandem"],
+            "complete control": ["tandem"],
+            "telemcontrol": ["tandem"],
+            "phantom": ["tandem"],
             "code": ["visual studio code", "code"],
             "vscode": ["visual studio code"]
         ]
         if let targets = aliases[needle] {
             for t in targets {
+                if t == "tandem" {
+                    return NSRunningApplication.current
+                }
                 if let hit = apps.first(where: { $0.localizedName?.lowercased() == t }) {
                     return hit
                 }
             }
         }
         // 3. Substring match on localizedName or bundleIdentifier
-        return apps.first(where: { app in
+        if let sub = apps.first(where: { app in
             (app.localizedName?.lowercased().contains(needle) == true) ||
             (app.bundleIdentifier?.lowercased().contains(needle) == true)
-        })
+        }) {
+            return sub
+        }
+        // 4. Universal Phonetic / Bigram Similarity Fallback across running apps (handles voice STT mishears on ANY app!)
+        var bestApp: NSRunningApplication? = nil
+        var bestScore: Double = 0.0
+        for app in apps {
+            guard let name = app.localizedName, !name.isEmpty else { continue }
+            let s = Self.diceBigramSimilarity(needle, name.lowercased())
+            if s >= 0.58 && s > bestScore {
+                bestScore = s
+                bestApp = app
+            }
+        }
+        return bestApp
+    }
+
+    /// Universal character-bigram Dice similarity (`0.0..1.0`) for matching voice STT mishears against installed/running macOS apps.
+    static func diceBigramSimilarity(_ aRaw: String, _ bRaw: String) -> Double {
+        let a = Array(aRaw.filter { $0.isLetter || $0.isNumber })
+        let b = Array(bRaw.filter { $0.isLetter || $0.isNumber })
+        guard a.count >= 3 && b.count >= 3 else { return 0.0 }
+        var aBigrams: [String: Int] = [:]
+        for i in 0..<(a.count - 1) {
+            let bg = "\(a[i])\(a[i + 1])"
+            aBigrams[bg, default: 0] += 1
+        }
+        var overlap = 0
+        for i in 0..<(b.count - 1) {
+            let bg = "\(b[i])\(b[i + 1])"
+            if let c = aBigrams[bg], c > 0 {
+                overlap += 1
+                aBigrams[bg] = c - 1
+            }
+        }
+        return (2.0 * Double(overlap)) / Double((a.count - 1) + (b.count - 1))
+    }
+
+    /// Fuzzy-resolves an unlaunched app query against `/Applications` & `/System/Applications` when `/usr/bin/open -a` misses.
+    private func resolveInstalledBundlePath(matching query: String) -> String? {
+        let low = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard low.count >= 3 else { return nil }
+        var bestPath: String? = nil
+        var bestScore: Double = 0.0
+        for dir in ["/Applications", "/System/Applications", "\(NSHomeDirectory())/Applications"] {
+            guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
+            for item in items where item.hasSuffix(".app") {
+                let base = String(item.dropLast(4)).lowercased()
+                if base == low || base.contains(low) {
+                    return "\(dir)/\(item)"
+                }
+                let score = Self.diceBigramSimilarity(low, base)
+                if score >= 0.58 && score > bestScore {
+                    bestScore = score
+                    bestPath = "\(dir)/\(item)"
+                }
+            }
+        }
+        return bestPath
     }
 
     /// Builds a Quartz on-screen layer-0 window count map by PID (works even if AX permission is off).
@@ -438,9 +510,11 @@ final class WindowStateManager: @unchecked Sendable {
         action: String,
         foreground: Bool = true,
         bounds: CGRect? = nil,
-        forceQuit: Bool = false
+        forceQuit: Bool = false,
+        windowTitle: String = ""
     ) -> [String: Any] {
         let act = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let winTitleNeedle = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         // 1. QUIT: Never launch an app that isn't running, and use NSRunningApplication.terminate()
         //    so Chrome's "Hold Cmd+Q to Quit" never blocks termination!
@@ -495,9 +569,14 @@ final class WindowStateManager: @unchecked Sendable {
                     "error": "'\(appName)' is not currently running."
                 ]
             } else {
+                let resolvedBundle = resolveInstalledBundlePath(matching: appName)
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-                proc.arguments = foreground ? ["-a", appName] : ["-g", "-a", appName]
+                if let bundlePath = resolvedBundle {
+                    proc.arguments = foreground ? [bundlePath] : ["-g", bundlePath]
+                } else {
+                    proc.arguments = foreground ? ["-a", appName] : ["-g", "-a", appName]
+                }
                 do {
                     try proc.run()
                     proc.waitUntilExit()
@@ -617,8 +696,19 @@ final class WindowStateManager: @unchecked Sendable {
             return res
 
         case "close_window":
-            let wins = axStandardWindows(axApp).filter { !(axBool($0, kAXMinimizedAttribute as String) ?? false) }
-            guard let frontWin = wins.first else {
+            let unminWins = axStandardWindows(axApp).filter { !(axBool($0, kAXMinimizedAttribute as String) ?? false) }
+            // Target specific named popup/window first (e.g. "Who's using Chrome?" / "Profile" / "Choose an account"),
+            // otherwise close the ACTUAL frontmost/focused window of the app (NEVER burying a popup to close the main browser behind it!)
+            let targetToClose: AXUIElement? = {
+                if !winTitleNeedle.isEmpty, let hit = findMatchingWindow(in: unminWins, matching: winTitleNeedle) {
+                    return hit
+                }
+                if let foc = focusedUnminimizedWindow(of: axApp) {
+                    return foc
+                }
+                return unminWins.first
+            }()
+            guard let frontWin = targetToClose else {
                 var res = snapshot(for: runningApp).toDict()
                 res["success"] = false
                 res["action"] = act
@@ -728,9 +818,13 @@ final class WindowStateManager: @unchecked Sendable {
                 usleep(180_000)
             }
 
-            // Step C: CRITICAL — If app is running with ZERO windows (`RUNNING_NO_WINDOWS`, e.g. closed Chrome/Finder/TextEdit window)!
+            // Step C: CRITICAL — If app has 0 windows OR ONLY a tiny floating mini-widget (<500x260, like Grok Bot's 442x176 "Sand" bar
+            // or a mini-player) when the user asked to open/restore/tile the main app, trigger LaunchServices `reopen` so the real workspace window opens!
             let afterUnminSnap = snapshot(for: runningApp)
-            if afterUnminSnap.totalWindowCount == 0 {
+            let hasFullWorkspaceWindow = afterUnminSnap.windows.contains { !$0.minimized && ($0.width >= 500 || $0.height >= 280) }
+            let needsMainWorkspaceWindow = afterUnminSnap.totalWindowCount == 0
+                || (!hasFullWorkspaceWindow && winTitleNeedle.isEmpty && ["open_or_focus", "restore", "maximize", "set_bounds"].contains(act))
+            if needsMainWorkspaceWindow {
                 // 1) Send macOS `reopen` AppleEvent via `/usr/bin/open -a`
                 if let bundleURL = runningApp.bundleURL {
                     let reopenProc = Process()
@@ -741,10 +835,11 @@ final class WindowStateManager: @unchecked Sendable {
                 }
                 for _ in 0..<7 {
                     usleep(40_000)
-                    if snapshot(for: runningApp).visibleWindowCount > 0 { break }
+                    let s = snapshot(for: runningApp)
+                    if s.windows.contains(where: { !$0.minimized && ($0.width >= 500 || $0.height >= 280) }) { break }
                 }
 
-                // 2) If STILL 0 windows, force-activate app and explicitly create a new window via Menu Bar or Cmd+N!
+                // 2) If STILL 0 windows at all, force-activate app and explicitly create a new window via Menu Bar or Cmd+N!
                 if snapshot(for: runningApp).totalWindowCount == 0 {
                     if foreground { _ = forceActivateApp(runningApp, axApp: axApp) }
                     usleep(40_000)
@@ -759,9 +854,13 @@ final class WindowStateManager: @unchecked Sendable {
                 }
             }
 
-            // Step D: Deterministic Split-View Focus Transfer & Window Raise (macOS 14-26 Tahoe safe!)
+            // Optional child/popup window match when user asked for a specific window title (e.g. "Bring Choose an account to the front")
+            let unminAfter = axStandardWindows(axApp).filter { !(axBool($0, kAXMinimizedAttribute as String) ?? false) }
+            let matchedPreferredWin: AXUIElement? = !winTitleNeedle.isEmpty ? findMatchingWindow(in: unminAfter, matching: winTitleNeedle) : nil
+
+            // Step D: Deterministic Split-View Focus Transfer & Window Raise (preserving active popups / `matchedPreferredWin`!)
             if foreground {
-                _ = forceActivateApp(runningApp, axApp: axApp)
+                _ = forceActivateApp(runningApp, axApp: axApp, preferredWindow: matchedPreferredWin)
             }
 
             // Step E: Resize / position window if `maximize` or `set_bounds` requested (works on ANY monitor size or second TV!)
@@ -844,20 +943,78 @@ final class WindowStateManager: @unchecked Sendable {
         }
     }
 
+    /// Returns the exact `AXWindow` ancestor owning `element` so clicking inside a popup/dialog (like Google's `"Choose an account"` OAuth window!)
+    /// raises THAT popup window rather than burying it behind the app's giant main window!
+    func owningWindow(of element: AXUIElement) -> AXUIElement? {
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &winRef) == .success,
+           let w = winRef, CFGetTypeID(w) == AXUIElementGetTypeID() {
+            return (w as! AXUIElement)
+        }
+        var cur = element
+        for _ in 0..<36 {
+            if (axString(cur, kAXRoleAttribute as String) ?? "") == "AXWindow" {
+                return cur
+            }
+            var pRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &pRef) == .success,
+               let p = pRef, CFGetTypeID(p) == AXUIElementGetTypeID() {
+                cur = p as! AXUIElement
+            } else {
+                break
+            }
+        }
+        return nil
+    }
+
+    private func focusedUnminimizedWindow(of axApp: AXUIElement) -> AXUIElement? {
+        for attr in [kAXFocusedWindowAttribute as String, kAXMainWindowAttribute as String] {
+            var wRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axApp, attr as CFString, &wRef) == .success,
+               let w = wRef, CFGetTypeID(w) == AXUIElementGetTypeID() {
+                let win = w as! AXUIElement
+                if (axString(win, kAXRoleAttribute as String) ?? "") == "AXWindow",
+                   !(axBool(win, kAXMinimizedAttribute as String) ?? false) {
+                    let t = axString(win, kAXTitleAttribute as String) ?? ""
+                    if t != "TandemOverlayHUD" && t != "TandemCommandConsole" {
+                        return win
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func findMatchingWindow(in windows: [AXUIElement], matching needleLow: String) -> AXUIElement? {
+        if needleLow.contains("profile") {
+            if let picker = windows.first(where: { Self.isAuxiliaryPickerTitle(axString($0, kAXTitleAttribute as String) ?? "") }) {
+                return picker
+            }
+        }
+        return windows.first(where: { w in
+            let t = (axString(w, kAXTitleAttribute as String) ?? "").lowercased()
+            return !t.isEmpty && t.contains(needleLow)
+        })
+    }
+
     /// Deterministically transfers macOS keyboard & frontmost window focus even in 50/50 split-view on macOS 14-26 (Tahoe),
-    /// where cooperative `NSRunningApplication.activate()` alone silently fails to pull focus out of an active Electron input box!
+    /// while strictly preserving Z-order of child popups/dialogs (`preferredWindow` or `focusedUnminimizedWindow`) so an OAuth
+    /// `"Choose an account"` popup is NEVER buried behind a larger background browser window!
     @discardableResult
-    func forceActivateApp(_ app: NSRunningApplication, axApp: AXUIElement? = nil) -> Bool {
+    func forceActivateApp(_ app: NSRunningApplication, axApp: AXUIElement? = nil, preferredWindow: AXUIElement? = nil) -> Bool {
         let targetPid = app.processIdentifier
         if app.isHidden {
             _ = app.unhide()
         }
         let ax = axApp ?? AXUIElementCreateApplication(targetPid)
         _ = AXUIElementSetAttributeValue(ax, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-        if let firstVisible = axStandardWindows(ax).first(where: { !(axBool($0, kAXMinimizedAttribute as String) ?? false) }) {
-            _ = AXUIElementPerformAction(firstVisible, kAXRaiseAction as CFString)
-            _ = AXUIElementSetAttributeValue(firstVisible, kAXMainAttribute as CFString, kCFBooleanTrue)
-            _ = AXUIElementSetAttributeValue(firstVisible, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        let windowToRaise: AXUIElement? = preferredWindow
+            ?? focusedUnminimizedWindow(of: ax)
+            ?? axStandardWindows(ax).first(where: { !(axBool($0, kAXMinimizedAttribute as String) ?? false) })
+        if let targetWin = windowToRaise {
+            _ = AXUIElementPerformAction(targetWin, kAXRaiseAction as CFString)
+            _ = AXUIElementSetAttributeValue(targetWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementSetAttributeValue(targetWin, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         }
         _ = app.activate()
 
@@ -880,9 +1037,9 @@ final class WindowStateManager: @unchecked Sendable {
             proc.waitUntilExit()
             for _ in 0..<6 {
                 if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPid {
-                    if let firstVisible = axStandardWindows(ax).first(where: { !(axBool($0, kAXMinimizedAttribute as String) ?? false) }) {
-                        _ = AXUIElementPerformAction(firstVisible, kAXRaiseAction as CFString)
-                        _ = AXUIElementSetAttributeValue(firstVisible, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    if let targetWin = windowToRaise {
+                        _ = AXUIElementPerformAction(targetWin, kAXRaiseAction as CFString)
+                        _ = AXUIElementSetAttributeValue(targetWin, kAXMainAttribute as CFString, kCFBooleanTrue)
                     }
                     return true
                 }

@@ -576,26 +576,31 @@ def build_live_tool_declarations() -> list[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="open_or_focus_app",
-            description="Launch or target a macOS application (opens in background when Split Control is active, or foreground when Full Takeover is active).",
+            description="Launch or target a macOS application (or bring a specific child/popup window like 'Choose an account' to the front via `window_title`).",
             parameters_json_schema={
                 "type": "object",
                 "properties": {
-                    "app_name": {"type": "string", "description": "macOS application name, e.g. 'Safari', 'Terminal', 'Notes'."},
+                    "app_name": {"type": "string", "description": "macOS application name, e.g. 'Safari', 'Terminal', 'Notes', 'Google Chrome'."},
                     "force_foreground": {"type": "boolean", "description": "Set true only if user explicitly asked to bring window to front."},
+                    "window_title": {"type": "string", "description": "Optional specific popup/child window title to bring to front, e.g. 'Choose an account'."},
                 },
                 "required": ["app_name"],
             },
         ),
         types.FunctionDeclaration(
             name="manage_app_window",
-            description="5-state aware macOS window & tab manager! Automatically heals minimized OR missing windows (`RUNNING_NO_WINDOWS`). Use `action='close_tab'` to close ONLY 1 browser tab (NEVER `close_window` for tabs!), `'reopen_closed_tab'` (`Cmd+Shift+T`), `'new_window'`, `'restore'`, `'minimize'`, `'maximize'`, `'fullscreen'`, `'hide'`, `'close_window'`, or `'quit'` (cleanly terminates app).",
+            description="5-state aware macOS window & tab manager! Automatically heals minimized OR missing windows (`RUNNING_NO_WINDOWS`). Pass `window_title` (e.g. 'profile' or 'Choose an account') to close/focus a specific popup window without touching the main browser! Use `action='close_tab'` to close ONLY 1 browser tab, `'reopen_closed_tab'` (`Cmd+Shift+T`), `'new_window'`, `'restore'`, `'minimize'`, `'maximize'`, `'fullscreen'`, `'hide'`, `'close_window'`, or `'quit'`.",
             parameters_json_schema={
                 "type": "object",
                 "properties": {
-                    "app_name": {"type": "string", "description": "Application name, e.g. 'Google Chrome', 'Safari', 'Blender', 'Terminal', 'Finder'."},
+                    "app_name": {"type": "string", "description": "Application name, e.g. 'Google Chrome', 'Safari', 'Blender', 'Terminal', 'Finder', 'Tandem'."},
                     "action": {
                         "type": "string",
                         "description": "One of: 'restore', 'new_window', 'minimize', 'maximize', 'fullscreen', 'hide', 'close_tab', 'reopen_closed_tab', 'close_window', 'quit'.",
+                    },
+                    "window_title": {
+                        "type": "string",
+                        "description": "Optional specific window/popup title to target (e.g. 'profile' to close the profile picker, or 'Choose an account').",
                     },
                 },
                 "required": ["app_name", "action"],
@@ -1879,6 +1884,7 @@ class LiveOrchestrator:
             return await self.router.open_or_focus_app(
                 app_name=str(args.get("app_name", "Finder")),
                 force_foreground=bool(args.get("force_foreground", True)),
+                window_title=str(args.get("window_title", "")),
             )
         if name == "find_and_open_on_mac":
             return await self.router.find_and_open_on_mac(
@@ -1897,6 +1903,7 @@ class LiveOrchestrator:
             return await self.router.manage_app_window(
                 app_name=str(args.get("app_name", "Finder")),
                 action=str(args.get("action", "minimize")),
+                window_title=str(args.get("window_title", "")),
             )
         if name == "execute_action_chain":
             return await self.router.execute_action_chain(str(args.get("steps_json", "[]")))

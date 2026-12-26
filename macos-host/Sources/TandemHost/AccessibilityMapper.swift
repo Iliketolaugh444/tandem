@@ -1093,7 +1093,8 @@ final class AccessibilityMapper: @unchecked Sendable {
             }
 
             if !clickedOk {
-                _ = WindowStateManager.shared.forceActivateApp(app, axApp: appEl)
+                let ownerWin = WindowStateManager.shared.owningWindow(of: winner.element)
+                _ = WindowStateManager.shared.forceActivateApp(app, axApp: appEl, preferredWindow: ownerWin)
                 usleep(20_000)
                 let (ok, msg) = InputDriver.shared.clickPoint(center, button: "left", clickCount: 1, smoothMove: true, allowMagneticSnap: false)
                 clickedOk = ok
@@ -1359,7 +1360,8 @@ final class AccessibilityMapper: @unchecked Sendable {
 
         let center = CGPoint(x: best.rect.midX, y: best.rect.midY)
         let (normX, normY) = DisplayGeometry.normalize(point: center, in: dispBounds)
-        _ = WindowStateManager.shared.forceActivateApp(app, axApp: appEl)
+        let ownerWin = WindowStateManager.shared.owningWindow(of: best.element)
+        _ = WindowStateManager.shared.forceActivateApp(app, axApp: appEl, preferredWindow: ownerWin)
         usleep(20_000)
         _ = AXUIElementSetAttributeValue(best.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         let (ok, msg) = InputDriver.shared.clickPoint(center, button: "left", clickCount: 1, smoothMove: true, allowMagneticSnap: false)

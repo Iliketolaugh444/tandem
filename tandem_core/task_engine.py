@@ -796,8 +796,8 @@ class TaskEngine:
 
         client = self._ensure_client()
         if client is not None and detect_provider_from_api_key(self.config.api_key) == "gemini":
-            # Fast 2-try cloud cascade (5.5s max budget so slow cloud spikes NEVER stall the user; instant M4 local fallback!)
-            for model_name, backoff in (("gemini-4-hydrogen", 0.0), ("gemini-3.8-flash", 0.25)):
+            # Fast cloud cascade starting with Free-Tier-friendly `gemini-4-helium`, failing over smoothly to local M4 Ollama!
+            for model_name, backoff in (("gemini-4-helium", 0.0), ("gemini-4-hydrogen", 0.15)):
                 if backoff > 0:
                     await asyncio.sleep(backoff)
                 try:
@@ -810,7 +810,7 @@ class TaskEngine:
                                 temperature=0.25,
                             ),
                         ),
-                        timeout=5.5,
+                        timeout=3.8,
                     )
                     parsed = json.loads((resp.text or "{}").strip())
                     if "best_index" in parsed:
@@ -820,7 +820,7 @@ class TaskEngine:
                 except Exception:
                     continue
 
-        # Optional secondary provider failover on 503/timeout before falling back to M4 local ranker
+        # Automatic local M4 Ollama (or configured secondary BYOK) failover on 429/503/timeout
         if sec is not None:
             prov, p_key, p_model = sec
             try:
@@ -830,7 +830,7 @@ class TaskEngine:
                     model=p_model,
                     prompt=prompt,
                     temperature=0.25,
-                    timeout=5.5,
+                    timeout=14.0 if prov == "ollama" else 5.5,
                 )
                 if "best_index" in r.parsed_json:
                     r.parsed_json["ranked_via"] = f"{prov}:{p_model}"

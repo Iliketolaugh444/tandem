@@ -1294,15 +1294,19 @@ class FastReflexRouter:
         app_name: str,
         force_foreground: bool = True,
         explicit_switch: bool = False,
+        window_title: str = "",
     ) -> dict[str, Any]:
         blocked, block_note = self.workspace.should_block_implicit_browser_switch(app_name, explicit_switch=explicit_switch)
         if blocked:
             # Keep user inside their already-pinned browser instead of popping open an unrequested browser!
-            res = await self.bridge.call("focus_app", {"name": self.workspace.pinned_browser, "foreground": True})
+            res = await self.bridge.call("focus_app", {"name": self.workspace.pinned_browser, "foreground": True, "window_title": window_title})
             return {**res, "pinned_app_enforced": self.workspace.pinned_browser, "note": block_note}
 
         fg = force_foreground or (self.control_mode == "full")
-        res = await self.bridge.call("focus_app", {"name": app_name, "foreground": fg})
+        focus_params: dict[str, Any] = {"name": app_name, "foreground": fg}
+        if window_title.strip():
+            focus_params["window_title"] = window_title.strip()
+        res = await self.bridge.call("focus_app", focus_params)
         if res.get("success", True):
             await self.workspace.pin_app(app_name)
             await self._record_teach_step({"op": "switch_app", "app_name": app_name, "label": f"Focus {app_name}"})
@@ -1808,7 +1812,7 @@ class FastReflexRouter:
                 '  "blender_3d_set": "<1 sentence describing the simple 3D room/props/lighting we can auto-build in Blender>"\n'
                 "}"
             )
-            for m_name in ("gemini-4-hydrogen", "gemini-3.8-flash"):
+            for m_name in ("gemini-4-helium", "gemini-4-hydrogen", "gemini-3.8-flash"):
                 try:
                     client = genai.Client(api_key=cfg.api_key, http_options={"api_version": "v1beta"})
                     resp = await asyncio.wait_for(
@@ -2090,12 +2094,12 @@ class FastReflexRouter:
             return results
         return {"success": False, "error": f"Unknown skill operation '{operation}'."}
 
-    async def manage_app_window(self, app_name: str, action: str = "minimize") -> dict[str, Any]:
+    async def manage_app_window(self, app_name: str, action: str = "minimize", window_title: str = "") -> dict[str, Any]:
         """5-State aware deterministic macOS window & tab controller:
         Supports: `open_or_focus`, `restore`/`unminimize`/`show`, `new_window`, `minimize`, `maximize`,
         `fullscreen`, `hide`, `close_tab` (closes ONLY active tab, never whole browser!),
         `reopen_closed_tab` (`Cmd+Shift+T` — restores closed tab or accidentally closed browser window!),
-        `close_window`, and `quit` (clean `NSRunningApplication.terminate()`, bypassing Chrome Hold-Cmd+Q!)."""
+        `close_window` (supports `window_title` e.g. `'profile'` or `'Choose an account'`), and `quit`."""
         t0 = time.perf_counter()
         safe_app = app_name.replace('"', "").strip() or "Finder"
         act = action.lower().strip()
@@ -2113,10 +2117,10 @@ class FastReflexRouter:
                 "quit_app": "quit",
                 "reopen_tab": "reopen_closed_tab",
             }.get(act, act)
-            res = await self.bridge.call(
-                "manage_window",
-                {"app_name": safe_app, "action": mapped, "foreground": True},
-            )
+            mw_params: dict[str, Any] = {"app_name": safe_app, "action": mapped, "foreground": True}
+            if window_title.strip():
+                mw_params["window_title"] = window_title.strip()
+            res = await self.bridge.call("manage_window", mw_params)
             if mapped == "quit":
                 await self.workspace.unpin_if_matches(safe_app)
             elif mapped in ("open_or_focus", "restore", "maximize", "new_window") and safe_app.lower() != "tandem":
