@@ -783,19 +783,48 @@ final class WindowStateManager: @unchecked Sendable {
                 }
 
                 if let targetWin = axStandardWindows(axApp).first(where: { !(axBool($0, kAXMinimizedAttribute as String) ?? false) }) {
+                    let visBounds = DisplayGeometry.quartzVisibleBounds(for: dispID)
                     var pt = targetRect.origin
                     var sz = targetRect.size
-                    if let posVal = AXValueCreate(.cgPoint, &pt) {
-                        _ = AXUIElementSetAttributeValue(targetWin, kAXPositionAttribute as CFString, posVal)
-                    }
+                    // Set size BEFORE position so macOS WindowServer shrinks wide windows prior to placing right-half origin!
                     if let sizeVal = AXValueCreate(.cgSize, &sz) {
                         _ = AXUIElementSetAttributeValue(targetWin, kAXSizeAttribute as CFString, sizeVal)
                     }
                     if let posVal = AXValueCreate(.cgPoint, &pt) {
                         _ = AXUIElementSetAttributeValue(targetWin, kAXPositionAttribute as CFString, posVal)
                     }
+                    if let sizeVal = AXValueCreate(.cgSize, &sz) {
+                        _ = AXUIElementSetAttributeValue(targetWin, kAXSizeAttribute as CFString, sizeVal)
+                    }
+                    usleep(35_000)
+                    // Closed-Loop On-Screen Overhang Clamp:
+                    // If an app enforces a minimum window width wider than `targetRect.width` (e.g. Chrome ~1100-1400px on a 1920px TV),
+                    // read back the REAL frame and shift `origin.x` / `origin.y` inward so 0 pixels ever hang off the edge of the monitor!
+                    if let actual = axFrame(targetWin) {
+                        var clampedOrigin = actual.origin
+                        var neededClamp = false
+                        if actual.maxX > visBounds.maxX + 4.0 {
+                            clampedOrigin.x = max(visBounds.minX, visBounds.maxX - actual.width)
+                            neededClamp = true
+                        }
+                        if clampedOrigin.x < visBounds.minX - 4.0 {
+                            clampedOrigin.x = visBounds.minX
+                            neededClamp = true
+                        }
+                        if actual.maxY > visBounds.maxY + 4.0 {
+                            clampedOrigin.y = max(visBounds.minY, visBounds.maxY - actual.height)
+                            neededClamp = true
+                        }
+                        if clampedOrigin.y < visBounds.minY - 4.0 {
+                            clampedOrigin.y = visBounds.minY
+                            neededClamp = true
+                        }
+                        if neededClamp, let clampedVal = AXValueCreate(.cgPoint, &clampedOrigin) {
+                            _ = AXUIElementSetAttributeValue(targetWin, kAXPositionAttribute as CFString, clampedVal)
+                            usleep(20_000)
+                        }
+                    }
                     recoverySteps.append(act == "maximize" ? "maximized_frame" : "positioned_frame")
-                    usleep(30_000)
                 }
             }
 

@@ -15,6 +15,8 @@ final class InputDriver: @unchecked Sendable {
     private let stateLock = NSLock()
     private var _isExecutingForegroundAction = false
     private var _abortRequested = false
+    private var _lastForegroundActionUptime: TimeInterval = 0
+    private var _lastHumanMouseYieldUptime: TimeInterval = 0
     private var lastEscapePressTime: TimeInterval = 0
     private var lastSyntheticMousePoint: CGPoint? = nil
 
@@ -26,12 +28,23 @@ final class InputDriver: @unchecked Sendable {
 
     var isExecutingForegroundAction: Bool {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _isExecutingForegroundAction }
-        set { stateLock.lock(); _isExecutingForegroundAction = newValue; stateLock.unlock() }
+        set {
+            stateLock.lock()
+            _isExecutingForegroundAction = newValue
+            _lastForegroundActionUptime = ProcessInfo.processInfo.systemUptime
+            stateLock.unlock()
+        }
     }
 
     var abortRequested: Bool {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _abortRequested }
         set { stateLock.lock(); _abortRequested = newValue; stateLock.unlock() }
+    }
+
+    var isInHumanMouseYieldCooldown: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (ProcessInfo.processInfo.systemUptime - _lastHumanMouseYieldUptime) < 1.8
     }
 
     private init() {}
@@ -64,10 +77,15 @@ final class InputDriver: @unchecked Sendable {
             }
         }
 
-        // 3. Global Physical Mouse Monitor (Hands-Free Desk-Bump Immunity: requires >=180pt intentional human pull,
-        //    and yields ONLY the active cursor glide without disconnecting the hands-free voice session!)
+        // 3. Global Physical Mouse Monitor (Hands-Free Desk-Bump Immunity: requires >=150pt intentional human pull,
+        //    latches a 1.8s turn-level yield cooldown so queued multi-scrolls halt immediately, and keeps voice session live!)
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]) { [weak self] event in
-            guard let self = self, self.isExecutingForegroundAction else { return }
+            guard let self = self else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            let recentlyActing: Bool = self.stateLock.withLock {
+                self._isExecutingForegroundAction || (now - self._lastForegroundActionUptime) < 0.90
+            }
+            guard recentlyActing else { return }
             if let cg = event.cgEvent {
                 let tag = cg.getIntegerValueField(.eventSourceUserData)
                 if tag == Self.tandemMagicTag {
@@ -77,13 +95,20 @@ final class InputDriver: @unchecked Sendable {
             if let lastSynth = self.lastSyntheticMousePoint {
                 let currentQuartz = event.cgEvent?.location ?? CGEvent(source: nil)?.location ?? lastSynth
                 let dist = hypot(currentQuartz.x - lastSynth.x, currentQuartz.y - lastSynth.y)
-                if dist < 180 { return }
+                if dist < 150 { return }
             }
-            // Yield active cursor move cleanly WITHOUT emitting `emergency_kill` (voice session stays connected!)
-            self.abortRequested = true
-            self.isExecutingForegroundAction = false
-            Task { @MainActor in
-                AppState.shared.log(.shield, "Intentional physical mouse grab detected — yielded cursor move (voice stays live).")
+            let shouldLogAndBroadcast: Bool = self.stateLock.withLock {
+                let fresh = (now - self._lastHumanMouseYieldUptime) >= 1.2
+                self._lastHumanMouseYieldUptime = now
+                self._abortRequested = true
+                self._isExecutingForegroundAction = false
+                return fresh
+            }
+            if shouldLogAndBroadcast {
+                LocalBridgeServer.shared.broadcastEvent(type: "mouse_yield", payload: ["cooldown_sec": 1.8])
+                Task { @MainActor in
+                    AppState.shared.log(.shield, "Intentional physical mouse grab detected — halted queued cursor/scroll actions (voice stays live).")
+                }
             }
         }
 
@@ -218,6 +243,14 @@ final class InputDriver: @unchecked Sendable {
 
     func denormalizePoint(x: Double, y: Double, normalized: Bool) -> CGPoint {
         if normalized {
+            // Auto-detect if model echoed raw Quartz screen coordinates (e.g. `x=1565, y=309` from a previous tool return)
+            // instead of clamping `1565` to the far-right `999` screen edge!
+            if x > 1000.0 || y > 1000.0 || x < 0.0 || y < 0.0 {
+                let rawPt = CGPoint(x: x, y: y)
+                if DisplayGeometry.allDisplaysUnionQuartzBounds().contains(rawPt) {
+                    return rawPt
+                }
+            }
             let dispBounds = DisplayGeometry.quartzBounds(for: DisplayGeometry.lastCapturedOrActiveDisplayID())
             let clampedX = max(0.0, min(999.0, x))
             let clampedY = max(0.0, min(999.0, y))
@@ -273,6 +306,7 @@ final class InputDriver: @unchecked Sendable {
     }
 
     func moveCursor(to target: CGPoint, smooth: Bool = true, label: String = "HOVER") -> Bool {
+        if isInHumanMouseYieldCooldown { return false }
         abortRequested = false
         isExecutingForegroundAction = true
         defer { isExecutingForegroundAction = false }
@@ -508,10 +542,19 @@ final class InputDriver: @unchecked Sendable {
     }
 
     func scroll(deltaX: Int32, deltaY: Int32, at point: CGPoint? = nil) -> (Bool, String) {
+        if isInHumanMouseYieldCooldown {
+            return (false, "Scroll halted — yielded to physical mouse grab.")
+        }
         if let pt = point {
-            _ = moveCursor(to: pt, smooth: false, label: "SCROLL")
+            if !moveCursor(to: pt, smooth: false, label: "SCROLL") {
+                return (false, "Scroll halted — yielded to physical mouse grab.")
+            }
             usleep(18_000)
         }
+        abortRequested = false
+        isExecutingForegroundAction = true
+        defer { isExecutingForegroundAction = false }
+
         guard let source = CGEventSource(stateID: .privateState) else {
             return (false, "Failed to create scroll CGEventSource.")
         }
@@ -524,6 +567,9 @@ final class InputDriver: @unchecked Sendable {
         let remX = deltaX % ticks
 
         for i in 0..<ticks {
+            if abortRequested || isInHumanMouseYieldCooldown {
+                return (false, "Scroll interrupted mid-wheel by physical mouse grab.")
+            }
             let sy = stepY + (i == 0 ? remY : 0)
             let sx = stepX + (i == 0 ? remX : 0)
             if sy == 0 && sx == 0 { continue }

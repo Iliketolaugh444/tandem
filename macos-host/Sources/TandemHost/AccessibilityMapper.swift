@@ -729,6 +729,7 @@ final class AccessibilityMapper: @unchecked Sendable {
             _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
             let winBounds = primaryContentWindowBounds(for: app, fallbackScreen: dispBounds)
+            let allAppWinBounds = allVisibleWindowsUnionBounds(for: app, fallbackScreen: dispBounds)
             let appLow = (app.localizedName ?? "").lowercased()
             let isBrowserApp = WindowStateManager.knownBrowserNamesLower.contains(appLow)
             // Only enforce web-only viewport when target is a browser AND not looking for browser-level controls
@@ -747,16 +748,16 @@ final class AccessibilityMapper: @unchecked Sendable {
                 var searchRoots: [AXUIElement] = allRoots
                 var activePageURL: String = ""
                 var webAreaUnion: CGRect = .null
+                var webAreas: [AXUIElement] = []
 
                 if isBrowserApp {
-                    var webAreas: [AXUIElement] = []
                     var fq: [(AXUIElement, Int)] = allRoots.map { ($0, 0) }
                     var fv = 0
                     while !fq.isEmpty && fv < 2200 {
                         let (cur, d) = fq.removeFirst()
                         fv += 1
                         let r = copyStringAttr(cur, kAXRoleAttribute as String) ?? ""
-                        if r == "AXWebArea", let wf = copyFrame(cur), wf.intersects(winBounds) {
+                        if r == "AXWebArea", let wf = copyFrame(cur), wf.intersects(allAppWinBounds) {
                             webAreas.append(cur)
                             webAreaUnion = webAreaUnion.isNull ? wf : webAreaUnion.union(wf)
                             if activePageURL.isEmpty, let u = copyURLAttr(cur), !u.isEmpty {
@@ -778,6 +779,8 @@ final class AccessibilityMapper: @unchecked Sendable {
                         searchRoots = webAreas
                     }
                 }
+                // If browser is currently displaying a native dialog/sheet/picker with 0 AXWebAreas, do NOT clip native controls!
+                let effectiveWebViewport = enforceWebViewport && !webAreas.isEmpty
 
                 let urlHandleAnchor: String = {
                     let lowU = activePageURL.lowercased()
@@ -795,13 +798,13 @@ final class AccessibilityMapper: @unchecked Sendable {
                 let dynamicTopChrome = min(72.0, max(38.0, winBounds.height * 0.065))
                 let fallbackWebRect = CGRect(
                     x: winBounds.minX + 2.0,
-                    y: winBounds.minY + (enforceWebViewport ? dynamicTopChrome : 0.0),
+                    y: winBounds.minY + (effectiveWebViewport ? dynamicTopChrome : 0.0),
                     width: max(60.0, winBounds.width - 4.0),
-                    height: max(80.0, winBounds.height - (enforceWebViewport ? dynamicTopChrome + 4.0 : 2.0))
+                    height: max(80.0, winBounds.height - (effectiveWebViewport ? dynamicTopChrome + 4.0 : 2.0))
                 )
                 let webViewportRect: CGRect = {
-                    if enforceWebViewport && !webAreaUnion.isNull {
-                        let clipped = webAreaUnion.intersection(winBounds.insetBy(dx: -4, dy: -4))
+                    if effectiveWebViewport && !webAreaUnion.isNull {
+                        let clipped = webAreaUnion.intersection(allAppWinBounds.insetBy(dx: -4, dy: -4))
                         if !clipped.isNull && clipped.width >= 60 && clipped.height >= 60 {
                             return clipped.insetBy(dx: -4, dy: -4)
                         }
@@ -853,11 +856,11 @@ final class AccessibilityMapper: @unchecked Sendable {
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     let low = combined.lowercased()
 
-                    // Exempt open menus & popovers anywhere inside the window (or floating slightly outside in split view!)
+                    // Allow controls in ANY visible window of the target app (main workspace window + floating palettes/dialogs!)
                     let isMenuOrPopupNode = ["AXMenuBarItem", "AXMenuItem", "AXMenu", "AXPopover"].contains(role)
                     let allowedRect = isMenuOrPopupNode
-                        ? winBounds.insetBy(dx: -48, dy: -48)
-                        : (enforceWebViewport ? webViewportRect : winBounds.insetBy(dx: -6, dy: -6))
+                        ? allAppWinBounds.insetBy(dx: -64, dy: -64)
+                        : (effectiveWebViewport ? webViewportRect : allAppWinBounds.insetBy(dx: -12, dy: -12))
 
                     if let rect = curRect,
                        rect.width >= 6, rect.height >= 6,
@@ -911,6 +914,19 @@ final class AccessibilityMapper: @unchecked Sendable {
                                     if ["AXButton", "AXLink", "AXTab", "AXRadioButton", "AXMenuItem", "AXPopUpButton"].contains(role) {
                                         score += 160
                                     }
+                                    // Universal Primary-Action vs Secondary-Overflow (`⋮` / `✕`) Disambiguation:
+                                    // Across ANY app toolkit, clicking an item name ("Creator Profile", "Project X") should hit the primary
+                                    // "Open <X>" / "<X>" control rather than adjacent "More actions for <X>" (`⋮`) or "Delete/Close <X>" (`✕`)!
+                                    let userAskedSecondary = ["more", "option", "delete", "remove", "close", "menu"].contains(where: { needle.contains($0) })
+                                    if !userAskedSecondary {
+                                        if lowTitleOnly.hasPrefix("more actions") || lowTitleOnly.hasPrefix("more options")
+                                            || lowTitleOnly.hasPrefix("options for") || lowTitleOnly.hasPrefix("delete ")
+                                            || lowTitleOnly.hasPrefix("remove ") || lowTitleOnly.hasPrefix("close ") {
+                                            score -= 310
+                                        } else if lowTitleOnly.hasPrefix("open ") || lowTitleOnly.hasPrefix("select ") || lowTitleOnly.hasPrefix("switch to ") {
+                                            score += 190
+                                        }
+                                    }
                                     if isEditableInput && (needle.contains("reply") || needle.contains("search") || needle.contains("message") || needle.contains("write") || needle.contains("happening")) {
                                         score += 450
                                     }
@@ -924,7 +940,7 @@ final class AccessibilityMapper: @unchecked Sendable {
                                     // to actually display a right sidebar AND the element is below the top navigation header (`relY > 0.16`)!
                                     let relX = (Double(rect.midX) - Double(winBounds.minX)) / max(1.0, Double(winBounds.width))
                                     let relY = (Double(rect.midY) - Double(winBounds.minY)) / max(1.0, Double(winBounds.height))
-                                    if enforceWebViewport && winBounds.width >= 1080 && relX > 0.76 && relY > 0.16 {
+                                    if effectiveWebViewport && winBounds.width >= 1080 && relX > 0.76 && relY > 0.16 {
                                         score -= 420
                                     }
 
@@ -1014,11 +1030,17 @@ final class AccessibilityMapper: @unchecked Sendable {
 
             var (candidates, anchorCenters, visited) = scanAppOnce()
             // Lazy Electron / WebView AX Hydration Retry:
-            // On first wake in Electron apps (`Grok Bot`, `Antigravity`, `Comet`, `Obsidian`), setting `AXManualAccessibility = true`
-            // takes ~100ms to populate the inner DOM tree. Retry once cleanly before reporting not found!
+            // 1) Fast 110ms retry after setting `AXManualAccessibility = true`.
+            // 2) If target split-view window was unfocused in the background (`!app.isActive`) and `useHardwareClick` is true,
+            //    activate it once so dormant background Electron/CEF windows hydrate their full Accessibility DOM!
             if candidates.isEmpty && !isCrossFallbackApp {
                 usleep(110_000)
                 (candidates, anchorCenters, visited) = scanAppOnce()
+                if candidates.isEmpty && useHardwareClick && !app.isActive {
+                    _ = WindowStateManager.shared.forceActivateApp(app, axApp: appEl)
+                    usleep(120_000)
+                    (candidates, anchorCenters, visited) = scanAppOnce()
+                }
             }
             lastVisitedCount = visited
 
@@ -1942,6 +1964,19 @@ final class AccessibilityMapper: @unchecked Sendable {
         return fallbackScreen
     }
 
+    /// Returns the union bounding box of ALL unminimized visible windows of `app` (so main windows AND floating palettes/dialogs
+    /// remain 100% clickable even if a compact floating widget also exists!).
+    private func allVisibleWindowsUnionBounds(for app: NSRunningApplication, fallbackScreen: CGRect) -> CGRect {
+        let snap = WindowStateManager.shared.snapshot(for: app)
+        let vis = snap.windows.filter { !$0.minimized }
+        guard let first = vis.first else { return fallbackScreen }
+        var u = CGRect(x: CGFloat(first.x), y: CGFloat(first.y), width: CGFloat(first.width), height: CGFloat(first.height))
+        for w in vis.dropFirst() {
+            u = u.union(CGRect(x: CGFloat(w.x), y: CGFloat(w.y), width: CGFloat(w.width), height: CGFloat(w.height)))
+        }
+        return u
+    }
+
     /// Collapses punctuation, spaces, and repeated consecutive letters (`"fluurry"` -> `"flury"`, `"flurry"` -> `"flury"`).
     private static func collapsedAlphaNum(_ s: String) -> String {
         var out: [Character] = []
@@ -2072,21 +2107,24 @@ final class AccessibilityMapper: @unchecked Sendable {
         }
 
         var ordered = contentWindows.isEmpty ? unminimized : contentWindows
-        // Sort primary content windows so larger main workspace windows beat tiny popups unless focused
+        // Sort primary content windows so larger main workspace windows beat tiny floating mini-widgets (<38% of main window area!)
         if ordered.count > 1 {
             let firstFocused = ordered.first
+            let maxArea: CGFloat = ordered.map { let f = copyFrame($0) ?? .zero; return f.width * f.height }.max() ?? 1.0
             ordered.sort { a, b in
+                let fa = copyFrame(a) ?? .zero
+                let fb = copyFrame(b) ?? .zero
+                let areaA = fa.width * fa.height
+                let areaB = fb.width * fb.height
                 if let f = firstFocused {
-                    if CFEqual(a, f) && !(copyStringAttr(a, kAXTitleAttribute as String) ?? "").lowercased().contains("who's using") {
+                    if CFEqual(a, f) && areaA >= maxArea * 0.38 && !(copyStringAttr(a, kAXTitleAttribute as String) ?? "").lowercased().contains("who's using") {
                         return true
                     }
-                    if CFEqual(b, f) && !(copyStringAttr(b, kAXTitleAttribute as String) ?? "").lowercased().contains("who's using") {
+                    if CFEqual(b, f) && areaB >= maxArea * 0.38 && !(copyStringAttr(b, kAXTitleAttribute as String) ?? "").lowercased().contains("who's using") {
                         return false
                     }
                 }
-                let fa = copyFrame(a) ?? .zero
-                let fb = copyFrame(b) ?? .zero
-                return (fa.width * fa.height) > (fb.width * fb.height)
+                return areaA > areaB
             }
         }
 

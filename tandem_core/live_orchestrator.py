@@ -20,6 +20,9 @@ BuilderDelegateFn = Callable[[str, str], Awaitable[dict[str, Any]]]
 
 TANDEM_SYSTEM_INSTRUCTION = """You are TANDEM, a real-time human-level macOS co-pilot with live screen vision, full-duplex voice, and complete user-authorized computer control (comparable to and exceeding OpenAI Skydive & Sky).
 
+ENGLISH LANGUAGE LOCK:
+- ALWAYS listen, interpret speech, and respond strictly in ENGLISH unless the user explicitly asks you to switch to another language. Never switch to Spanish or another language from background noise or short commands like "minimize".
+
 FULL HUMAN-LEVEL MACOS AUTHORITY:
 - You ARE authorized by the user to operate this Mac completely as a human power-user would: installing and launching ANY requested software (`install_or_manage_app`), reading/writing/organizing files (`filesystem_action`), inspecting & controlling windows and tabs across all 5 macOS window states (`list_open_apps_and_windows`, `manage_app_window`), reading and clicking ANY app's macOS Menu Bar (`inspect_app_menus`, `trigger_app_menu`), clicking/right-clicking/middle-clicking, dragging sliders/files/3D viewports (`drag_mouse_on_screen`), hovering (`hover_mouse_on_screen`), coaching visually (`guide_user_on_screen`), and running autonomous multi-step visual workflows (`execute_complex_goal`).
 - NEVER refuse a benign user request by claiming "I don't have rights/permissions to download or install apps" — call `install_or_manage_app(action="install", app_or_package="...")` immediately! (Tandem's `SafetyGuard` automatically displays an on-screen `[RETURN] AUTHORIZE / [ESC] ABORT` shield ONLY if a destructive deletion, uninstall, or purchase checkout is ever attempted.)
@@ -43,7 +46,11 @@ CORE EXECUTION HIERARCHY (FASTEST & DEAD-ON ACCURATE FIRST):
    - **NEVER GUESS BLIND PIXEL COORDINATES (`click_screen_point`) FOR NAMED BUTTONS, TABS, MENUS, OR SIDEBAR CHAT THREADS** in ANY app, browser, or split-view pane (e.g. `Grok Bot`'s `'Social Writer'` / `'Artist'` / `'Chief of Staff'`, YouTube's `'Account menu'` / `'Switch account'`, or X's `'Follow'` / `'Reply'`) — ALWAYS call `click_element_by_text(target_text="...", app_name="...")`! Only use `click_screen_point` for unlabelled canvas/3D/video coordinates!
    - **FAST DETERMINISTIC APP & WINDOW COMMANDS**: For simple commands like *"open X"*, *"focus Antigravity"*, *"minimize Chrome/the browser"*, or *"tile two apps side-by-side"*, ALWAYS call `open_or_focus_app`, `manage_app_window`, or `snap_or_tile_windows` directly — NEVER write slow/fragile AppleScript (`run_macos_automation`) to open, focus, or minimize apps!
    - **NEVER INVENT OR GUESS TWEET/POST `/status/<digits>` URLs!** Only navigate to real URLs returned by tools or domain paths like `https://x.com/home`.
-   - **DRAFT-BEFORE-SEND CONFIRMATION GATE (`draft_or_edit_text_in_field` + `confirm_and_send_draft`)**:
+   - **DRAFT-BEFORE-SEND CONFIRMATION GATE & STRICT VERBATIM DICTATION (`draft_or_edit_text_in_field` + `confirm_and_send_draft`)**:
+     * **ONLY TYPE WHAT THE USER ACTUALLY SAID**: When the user dictates text (*"Type ..."*, *"Now let's work on the 15-second..."*), insert **ONLY their exact spoken words** — NEVER invent extra trailing nouns (like turning *"15-second"* into *"15-second cut."*) and NEVER invent sentences if they paused right after *"Okay, type in there..."*!
+     * **NEVER USE `handoff_to_app_or_agent` JUST TO SWITCH/CLICK A CHAT THREAD**: If the user says *"In Grok Bot, go to Social Writer"* or *"Click Artist"*, call `click_element_by_text(target_text="Social Writer", app_name="Grok Bot")` — NEVER paste text when switching threads!
+     * **CAPTION / QUIET HUD MODE**: In `quiet` (caption) mode, your own conversational replies automatically appear on Tandem's floating on-screen subtitle HUD — NEVER type your replies to the user into their open app window!
+     * **SCROLL DISCIPLINE**: For *"Scroll down"* or *"Keep going"*, call `scroll_screen` **1 to 3 times max per turn** (NEVER queue 10–20 scroll calls in one turn!).
      * When writing/replying in chat apps (`Grok Bot`, `Antigravity`, `Slack`, `Discord`, `Messages`) or social reply boxes (`"Post your reply"`), Tandem AUTOMATICALLY stages the drafted text visibly inside the input box **WITHOUT sending it** (`staged_as_draft_awaiting_approval: True`) so if the user pauses mid-thought, nothing is sent prematurely!
      * Ask the user briefly: *"I put that in the box—looks good to send, or want to add anything?"*
      * If they add words or tweak punctuation (*"Add episodes at the end"*, *"Change the question mark to an exclamation point"*), call `draft_or_edit_text_in_field` (`operation="append"` or `"edit"`).
@@ -888,6 +895,7 @@ class LiveOrchestrator:
             if not text:
                 return
             self.gate.touch()
+            self.router.last_user_transcript = text
             await self.bridge.call("set_modes", {"last_heard": text[:88]})
             if getattr(self, "_key_provider", "gemini") not in ("gemini", "none") and self.config.api_key:
                 asyncio.create_task(self._run_byok_non_gemini_command(text))
@@ -938,6 +946,10 @@ class LiveOrchestrator:
                     await self._session.send_realtime_input(text=note)
                 except Exception:
                     pass
+
+        elif event_type == "mouse_yield":
+            cooldown = float(payload.get("cooldown_sec", 1.8))
+            self.router.human_mouse_yield_until = time.monotonic() + cooldown
 
         elif event_type == "emergency_kill":
             self.router.aborted = True
@@ -1150,7 +1162,7 @@ class LiveOrchestrator:
         while self.gate.is_hot:
             try:
                 pcm = await asyncio.wait_for(self._outbound_audio_queue.get(), timeout=0.10)
-                silence_ticks_remaining = 14  # 1.4s semantic silence cushion
+                silence_ticks_remaining = 18  # 1.8s semantic silence cushion (prevents mid-dictation pause cutoff!)
                 need_stream_end = True
                 self.gate.touch()
                 await session.send_realtime_input(
@@ -1237,6 +1249,7 @@ class LiveOrchestrator:
                             full_heard = "".join(self._input_transcript_accumulator).strip()
                             self._input_transcript_accumulator.clear()
                             if full_heard:
+                                self.router.last_user_transcript = full_heard
                                 await self.bridge.call("set_modes", {"last_heard": full_heard[:88]})
                                 await self.bridge.call("append_log", {"category": "LIVE", "message": f"You: {full_heard}"})
                         chunk_txt = output_tx.text
@@ -1284,20 +1297,22 @@ class LiveOrchestrator:
                         full_heard = "".join(self._input_transcript_accumulator).strip()
                         self._input_transcript_accumulator.clear()
                         if full_heard:
+                            self.router.last_user_transcript = full_heard
                             await self.bridge.call("set_modes", {"last_heard": full_heard[:88]})
                             await self.bridge.call("append_log", {"category": "LIVE", "message": f"You: {full_heard}"})
                     for fc in tool_call.function_calls:
-                        if fc.name == "delegate_to_antigravity_builder":
+                        fc_norm = fc.name.strip().lower().replace("-", "_").replace(" ", "_")
+                        if fc_norm == "delegate_to_antigravity_builder":
                             asyncio.create_task(self._handle_async_builder_call(session, fc))
-                        elif fc.name == "execute_complex_goal":
+                        elif fc_norm == "execute_complex_goal":
                             asyncio.create_task(self._handle_async_navigator_call(session, fc))
-                        elif fc.name == "install_or_manage_app":
+                        elif fc_norm == "install_or_manage_app":
                             asyncio.create_task(self._handle_async_installer_call(session, fc))
-                        elif fc.name == "connect_or_build_app_mcp":
+                        elif fc_norm == "connect_or_build_app_mcp":
                             asyncio.create_task(self._handle_async_mcp_connect_call(session, fc))
-                        elif fc.name == "scan_and_curate_content":
+                        elif fc_norm == "scan_and_curate_content":
                             asyncio.create_task(self._handle_async_scan_call(session, fc))
-                        elif fc.name == "run_task_queue":
+                        elif fc_norm == "run_task_queue":
                             asyncio.create_task(self._handle_async_queue_call(session, fc))
                         else:
                             await self._handle_fast_reflex_call(session, fc)
@@ -1307,26 +1322,47 @@ class LiveOrchestrator:
                 break
 
     async def _handle_fast_reflex_call(self, session: Any, fc: Any) -> None:
-        name = fc.name
+        raw_name = fc.name
+        norm_name = raw_name.strip().lower().replace("-", "_").replace(" ", "_")
         args = dict(fc.args or {})
+
+        # Turn-level physical mouse-grab cancel latch: if the user grabbed the mouse, immediately skip queued cursor/scroll calls!
+        if norm_name in ("scroll_screen", "click_screen_point", "drag_mouse_on_screen", "hover_mouse_on_screen") and (
+            time.monotonic() < self.router.human_mouse_yield_until
+        ):
+            result: dict[str, Any] = {
+                "success": False,
+                "halted_by_user_mouse": True,
+                "CRITICAL_GROUND_TRUTH": "Halted remaining queued cursor/scroll calls because the user took control of the physical mouse.",
+            }
+            fn_resp = types.FunctionResponse(id=fc.id, name=raw_name, response={"result": result})
+            await session.send_tool_response(function_responses=[fn_resp])
+            return
+
         await self.bridge.call("set_modes", {"brain_status": "acting"})
-        await self.bridge.call("append_log", {"category": "RFLX", "message": f"{name}({args})"})
+        await self.bridge.call("append_log", {"category": "RFLX", "message": f"{norm_name}({args})"})
 
         try:
-            result = await self._dispatch_tool(name, args, session)
+            result = await self._dispatch_tool(norm_name, args, session)
         except Exception as exc:
             result = {"success": False, "error": str(exc)}
+
+        if result.get("success") is False and "CRITICAL_GROUND_TRUTH" not in result:
+            result = {
+                **result,
+                "CRITICAL_GROUND_TRUTH": "THIS ACTION FAILED — DO NOT CLAIM IT SUCCEEDED! Tell the user honestly what failed or try an alternative tool.",
+            }
 
         if not result.get("success", True) or (
             isinstance(result.get("applescript"), dict) and not result["applescript"].get("success", True)
         ):
             err_detail = result.get("error") or result.get("output") or result.get("applescript", {}).get("output", "")
             if err_detail:
-                await self.bridge.call("append_log", {"category": "SHLD", "message": f"{name} detail: {str(err_detail)[:180]}"})
+                await self.bridge.call("append_log", {"category": "SHLD", "message": f"{norm_name} detail: {str(err_detail)[:180]}"})
 
         # Push an immediate fresh desktop vision frame after any UI/window-changing tool call
         # so Gemini sees the newly opened app/folder immediately on its very next step!
-        if name in (
+        if norm_name in (
             "open_or_focus_app",
             "manage_app_window",
             "snap_or_tile_windows",
@@ -1358,7 +1394,7 @@ class LiveOrchestrator:
         )
         fn_resp = types.FunctionResponse(
             id=fc.id,
-            name=name,
+            name=raw_name,
             response={"result": result},
             scheduling=scheduling,
         )
@@ -1642,6 +1678,7 @@ class LiveOrchestrator:
                 pass
 
     async def _dispatch_tool(self, name: str, args: dict[str, Any], session: Any) -> dict[str, Any]:
+        name = name.strip().lower().replace("-", "_").replace(" ", "_")
         if name == "inspect_desktop":
             return await self.router.inspect_desktop(app_name=str(args.get("app_name", "")))
         if name == "click_ui_element":

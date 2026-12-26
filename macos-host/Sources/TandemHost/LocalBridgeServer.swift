@@ -439,7 +439,7 @@ final class LocalBridgeServer: @unchecked Sendable {
             let hwClick = params["hardware_click"] as? Bool ?? true
             let webOnly = params["web_content_only"] as? Bool ?? false
             let allowCross = params["allow_cross_app"] as? Bool ?? false
-            let res = AccessibilityMapper.shared.findAndClickByText(
+            var res = AccessibilityMapper.shared.findAndClickByText(
                 targetText: targetText,
                 nearText: nearText,
                 appName: appName,
@@ -448,6 +448,19 @@ final class LocalBridgeServer: @unchecked Sendable {
                 webContentOnly: webOnly,
                 allowCrossAppFallback: allowCross
             )
+            // Universal Apple M4 Neural Engine Vision OCR Fallback (strictly when AX comes up empty & hardware click is active!):
+            // Handles unfocused background Electron windows, custom canvases, games, SDL/CEF, profile pickers, and unlabelled toolkits!
+            if (res["success"] as? Bool) != true && hwClick {
+                let ocrRes = await ScreenCaptureEngine.shared.findAndClickByVisionOCR(
+                    targetText: targetText,
+                    nearText: nearText,
+                    appName: appName,
+                    allowCrossApp: allowCross
+                )
+                if (ocrRes["success"] as? Bool) == true {
+                    res = ocrRes
+                }
+            }
             let logMsg = (res["message"] as? String) ?? (res["error"] as? String) ?? "click_by_text '\(targetText)'"
             await MainActor.run { AppState.shared.log(.reflex, logMsg) }
             return res

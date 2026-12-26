@@ -47,6 +47,58 @@ class FastReflexRouter:
         self.enforce_draft_gate_in_test: bool = False
         self._pending_draft_context: dict[str, Any] | None = None
         self._last_toggle_click: tuple[str, str, float] | None = None
+        self.last_user_transcript: str = ""
+        self.human_mouse_yield_until: float = 0.0
+
+    @staticmethod
+    def _is_dangling_dictation_setup(transcript: str) -> bool:
+        """Detects when the user paused mid-setup ('Okay, type in there in...', 'Type in here') BEFORE speaking
+        any actual message content — preventing the voice model from inventing hallucinated paragraphs!"""
+        import re as _re
+
+        raw = transcript.strip().lower()
+        if not raw:
+            return False
+        cleaned = _re.sub(r"[^a-z0-9'\s]", " ", raw)
+        cleaned = _re.sub(r"\s+", " ", cleaned).strip()
+        # Strip leading conversational fillers
+        while True:
+            nxt = _re.sub(
+                r"^(?:okay|ok|hey|tandem|alright|so|now|please|um|uh|well|let's|lets|can you|go ahead and)\s+",
+                "",
+                cleaned,
+            ).strip()
+            if nxt == cleaned:
+                break
+            cleaned = nxt
+        return bool(
+            _re.match(
+                r"^(?:type|write|put|enter|paste|dictate)(?:\s+(?:in|into|inside|on|at|there|here|that|this|the|box|field|chat|input|it|for|me|to)){0,6}$",
+                cleaned,
+            )
+        )
+
+    @staticmethod
+    def _is_navigation_only_utterance(transcript: str, candidate_message: str) -> bool:
+        """Detects when the user only asked to switch/click a thread or app ('In Grok Bot, go to Social Writers')
+        so `handoff_to_app_or_agent` clicks the thread instead of pasting synthetic text like 'Switching to Social Writer.'!"""
+        import re as _re
+
+        msg_low = candidate_message.strip().lower()
+        if msg_low.startswith(("switching to ", "navigating to ", "opening ", "going to ", "selecting ")) and len(msg_low.split()) <= 8:
+            return True
+        raw = transcript.strip().lower()
+        if not raw:
+            return False
+        has_content_verb = bool(
+            _re.search(
+                r"\b(?:tell|say|type|write|send|drop|hand|handoff|give|paste|ask|message|reply|draft|idea|note|explain|share|prompt|build|fix|create|make)\b",
+                raw,
+            )
+        )
+        if has_content_verb:
+            return False
+        return bool(_re.search(r"\b(?:go to|switch to|click|open|focus|select|contact|find)\b", raw))
 
     async def _record_teach_step(self, step: dict[str, Any]) -> None:
         """When TEACH workflow recording is armed, appends programmatic voice/co-pilot steps
@@ -479,6 +531,47 @@ class FastReflexRouter:
         resolved_app = self._resolve_ai_or_chat_app_alias(app_name)
         target_thread = target_chat_or_agent.strip()
 
+        # Firewall A: Dangling Incomplete Dictation Setup ('Okay, type in there in...') -> focus app/thread & wait, NEVER paste invented text!
+        if self._is_dangling_dictation_setup(self.last_user_transcript):
+            await self.open_or_focus_app(resolved_app, force_foreground=True)
+            matched_thread = None
+            if target_thread:
+                t_res = await self.click_element_by_text(target_text=target_thread, app_name=resolved_app)
+                matched_thread = t_res.get("matched_label")
+            if self.feedback_mode != "ghost":
+                await self.bridge.call(
+                    "show_subtitle",
+                    {"speaker": "TANDEM", "text": "Ready — go ahead and tell me what to type.", "duration": 4.0},
+                )
+            return {
+                "success": True,
+                "awaiting_user_dictation": True,
+                "delivered_to": resolved_app,
+                "selected_chat_match": matched_thread,
+                "verified_paste": False,
+                "verified_sent": False,
+                "note": "User paused right after 'type in there' before speaking the message. DO NOT invent text — ask briefly what they want to type!",
+            }
+
+        # Firewall B: Pure Thread/App Switch ('In Grok Bot, go to Social Writers') -> click thread ONLY, NEVER paste synthetic text!
+        if target_thread and self._is_navigation_only_utterance(self.last_user_transcript, clean_msg):
+            await self.open_or_focus_app(resolved_app, force_foreground=True)
+            nav_res = await self.click_element_by_text(target_text=target_thread, app_name=resolved_app)
+            return {
+                "success": bool(nav_res.get("success")),
+                "switched_thread_only": True,
+                "delivered_to": resolved_app,
+                "target_chat_or_agent": target_thread,
+                "selected_chat_match": nav_res.get("matched_label"),
+                "verified_paste": False,
+                "verified_sent": False,
+                "message": (
+                    f"Switched to '{nav_res.get('matched_label') or target_thread}' in {resolved_app} without typing into the box."
+                    if nav_res.get("success")
+                    else str(nav_res.get("error") or f"Could not find '{target_thread}' in {resolved_app}.")
+                ),
+            }
+
         handoff_dir = USER_TANDEM_DIR / "handoffs"
         handoff_dir.mkdir(parents=True, exist_ok=True)
         ts = int(time.time())
@@ -815,6 +908,27 @@ class FastReflexRouter:
         op = operation.strip().lower()
         eff_app = self.workspace.effective_app(app_name)
 
+        # Firewall: If user paused right after a dangling setup ('Okay, type in there in...'), focus the field & wait — NEVER paste invented words!
+        if op in ("set", "replace_all", "write", "draft", "append") and self._is_dangling_dictation_setup(self.last_user_transcript):
+            if eff_app:
+                await self.open_or_focus_app(eff_app, force_foreground=True)
+            if field_hint.strip():
+                await self.bridge.call(
+                    "focus_input",
+                    {"field_hint": field_hint.strip(), "app_name": eff_app, "exclude_address_bar": True},
+                )
+            if self.feedback_mode != "ghost":
+                await self.bridge.call(
+                    "show_subtitle",
+                    {"speaker": "TANDEM", "text": "Ready — go ahead and tell me what to type.", "duration": 4.0},
+                )
+            return {
+                "success": True,
+                "awaiting_user_dictation": True,
+                "staged_as_draft_awaiting_approval": False,
+                "note": "User paused right after 'type in there' before speaking the message. DO NOT invent text — ask briefly what they want to type!",
+            }
+
         # Draft-Before-Send Protection: NEVER auto-press Return when writing/editing text if `confirm_before_send` is ON
         # unless `force_send_now=True` (user explicitly approved sending!).
         gate_active = self.confirm_before_send and (type(self.bridge).__name__ == "BridgeClient" or self.enforce_draft_gate_in_test)
@@ -972,6 +1086,12 @@ class FastReflexRouter:
                                 "error": f"Could not find '{find_text}' inside current field text: \"{cur_text}\"",
                             }
                         updated = fuzzy_pat.sub(replace_with, cur_text, count=1)
+
+                if replace_with == "" and op in ("edit", "find_replace", "replace"):
+                    updated = _re.sub(r"[ \t]{2,}", " ", updated)
+                    updated = _re.sub(r"\s+([,.;:!?])", r"\1", updated)
+                    updated = _re.sub(r"(\w)\.\s+([a-z])", r"\1 \2", updated)
+                    updated = updated.strip()
 
                 pw = await asyncio.create_subprocess_exec("/usr/bin/pbcopy", stdin=asyncio.subprocess.PIPE)
                 await pw.communicate(input=updated.encode("utf-8"))
@@ -1139,16 +1259,23 @@ class FastReflexRouter:
         x: float = 500,
         y: float = 500,
     ) -> dict[str, Any]:
-        # When a working app is pinned (e.g. Chrome tiled on the right half x=500..1000 while Antigravity sits on x=0..500!),
-        # clamp `(x, y)` strictly inside the pinned app's window bounds so scrolling NEVER hits the neighbor window!
+        if time.monotonic() < self.human_mouse_yield_until:
+            return {
+                "success": False,
+                "halted_by_user_mouse": True,
+                "error": "Scroll halted: user took control of physical mouse.",
+            }
+        # If model echoed raw Quartz screen pixel coordinates (e.g. `x=1565, y=309` from a previous click return),
+        # dispatch directly in screen coordinates without clamping to `0..999`!
+        raw_pixels = (x > 1000.0 or y > 1000.0 or x < 0.0 or y < 0.0)
         target_x, target_y = float(x), float(y)
-        if self.workspace.pinned_app:
+        if not raw_pixels and self.workspace.pinned_app:
             await self.workspace.refresh_pinned_window_bounds()
             target_x, target_y = self.workspace.clamp_point_to_pinned_window(target_x, target_y)
 
         d = direction.lower().strip()
         dx, dy = 0, 0
-        mag = abs(int(amount))
+        mag = min(900, abs(int(amount)))
         if d == "down":
             dy = -mag
         elif d == "up":
@@ -1159,7 +1286,7 @@ class FastReflexRouter:
             dx = -mag
         return await self.bridge.call(
             "scroll",
-            {"dx": dx, "dy": dy, "x": target_x, "y": target_y, "normalized": True},
+            {"dx": dx, "dy": dy, "x": target_x, "y": target_y, "normalized": not raw_pixels},
         )
 
     async def open_or_focus_app(
