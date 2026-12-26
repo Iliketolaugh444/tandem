@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tandem-copilot"
+version = "0.1.0"
+description = "Tandem: High-speed zero-idle-burn macOS voice & vision co-pilot powered by Gemini Live and Google Antigravity SDK."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "google-genai>=1.0.0",
+    "google-antigravity>=0.1.0",
+    "mcp>=2.0.0",
+    "pillow>=10.0.0",
+    "numpy>=1.26.0",
+    "pydantic>=2.6.0",
+    "python-dotenv>=1.0.0",
+    "rich>=13.0.0",
+]
+
+[project.scripts]
+tandem = "tandem_core.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["tandem_core*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

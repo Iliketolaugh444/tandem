@@ -1,0 +1,12 @@
+{
+  "name": "tandem-macos",
+  "displayName": "Tandem Neural Mac Co-Pilot",
+  "version": "1.0.0",
+  "description": "Zero-focus-stealing macOS Split Control, Full Cursor/Keyboard Takeover, ScreenCaptureKit vision, and Cyberpunk HUD overlays for Antigravity.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Capture my live Mac screen via Tandem and highlight the active window controls on the HUD",
+    "Inspect Safari or Finder in Split Control without moving my mouse cursor",
+    "Switch Tandem to Quiet HUD mode and draw a neon reticle over the target button"
+  ]
+}

@@ -1,0 +1,21 @@
+# Secrets & Local Vaults (NEVER commit API keys)
+.env
+.env.*
+!.env.example
+*.token
+
+# Python Virtual Env & Build Artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+
+# Swift Package Manager & App Bundles
+macos-host/.build/
+macos-host/.swiftpm/
+dist/
+
+# macOS Metadata
+.DS_Store
