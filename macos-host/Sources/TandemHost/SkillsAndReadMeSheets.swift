@@ -502,7 +502,7 @@ struct ReadMeGuideSheetView: View {
     private let tabs = [
         "1. OVERVIEW & HUD",
         "2. MODES & DRAFT GATE",
-        "3. API KEYS & MODELS",
+        "3. API KEYS & $0 HYBRID",
         "4. BRAIN, MCP & STUDIO",
         "5. FEEDBACK & IDEAS"
     ]
@@ -564,9 +564,10 @@ struct ReadMeGuideSheetView: View {
                                 title: "WHAT TANDEM IS & ZERO-IDLE-BURN ARCHITECTURE",
                                 accent: HackerTheme.neonEmerald,
                                 bullets: [
-                                    "Tandem is your hands-free voice, live-screen vision, and computer-use co-pilot for macOS. It sees your display via Apple's ScreenCaptureKit and clicks, searches, scrolls, tiles windows, and installs/drives apps like a human power-user.",
-                                    "ZERO IDLE QUOTA BURN: When you aren't talking for 60 seconds, Tandem automatically parks to 0 tokens/min. Your Mac's M4 chip listens locally offline with a 2-second pre-speech buffer, waking the cloud link instantly the moment you speak.",
-                                    "DRAGGABLE COMMAND BAR + LEFT/RIGHT COLUMN VIEWS (◧ | ▬ | ◨): Drag the 2-row Top Command Bar anywhere on your monitor without stealing focus! Click the ◧ Left, ▬ Top, or ◨ Right buttons right inside the bar (or in Control Engine) to dock it vertically as a side column whenever you want your top edge clear."
+                                    "Tandem is your hands-free voice, live-screen vision, and computer-use co-pilot for macOS. It sees your display via Apple's ScreenCaptureKit + M4 Vision OCR + Accessibility and clicks, searches, scrolls, tiles windows, and drives apps like a human power-user.",
+                                    "ZERO IDLE QUOTA BURN: When you aren't talking for 60 seconds, Tandem automatically parks to 0 tokens/min. Your Mac's Apple Silicon chip listens locally offline with a 2-second pre-speech buffer, waking the stream the moment you speak.",
+                                    "1-CLICK $0 HYBRID LOCAL AI: Only have a Free-Tier Gemini key (which hits 429 limits on heavy tasks) or no paid key at all? Click 'FREE LOCAL AI ($0 HYBRID)' right next to SAVE KEY in the main window to 1-click install a local Apple Silicon vision brain (Qwen3-VL) with zero Terminal commands!",
+                                    "DRAGGABLE COMMAND BAR + LEFT/RIGHT COLUMN VIEWS (◧ | ▬ | ◨): Drag the 2-row Top Command Bar anywhere on your monitor without stealing focus, or click ◧ Left, ▬ Top, or ◨ Right inside the bar to dock it vertically."
                                 ]
                             )
                             guideSection(
@@ -610,20 +611,22 @@ struct ReadMeGuideSheetView: View {
                             )
                         } else if selectedTab == 2 {
                             guideSection(
-                                title: "AES-256 MACOS KEYCHAIN SECURITY",
-                                accent: HackerTheme.neonEmerald,
+                                title: "⚡ 1-CLICK $0 HYBRID SETUP (FREE GEMINI VOICE + LOCAL APPLE SILICON BRAIN)",
+                                accent: HackerTheme.warningAmber,
                                 bullets: [
-                                    "When you paste a key and click SAVE KEY, Tandem encrypts it inside your macOS Login Keychain (AES-256, service 'dev.openskydive.tandem') and scrubs plaintext keys from config files.",
-                                    "The top telemetry bar ('LIVE • NAV • MCP • VOICE') automatically detects which provider your key belongs to and displays the exact capabilities unlocked by that key."
+                                    "WHY HYBRID? Free Google AI Studio keys ('AIza...') give awesome full-duplex voice ('gemini-4-live'), but quickly hit 429 rate-limit blocks on heavy multi-step planning.",
+                                    "1-CLICK GUI WIRING (NO TERMINAL REQUIRED!): Click the 'FREE LOCAL AI ($0 HYBRID)' / 'LOCAL AI' button right next to SAVE KEY at the top of Tandem! Tandem detects your Mac's Unified Memory (recommending 'qwen3-vl:8b-instruct' for 16GB–24GB+ Macs or 'qwen3-vl:4b-instruct' for 8GB Macs), installs/starts Ollama if needed, downloads the vision model with live GUI progress, and auto-wires it!",
+                                    "HOW IT RUNS: Keep your Free Gemini key in SAVE KEY for instant two-way voice, while your Mac's M1–M4 GPU automatically handles $0 rate-limit-free visual planning & 429 failover ('NAV: gemini-4-helium + M4(qwen3-vl:8b-instruct)').",
+                                    "100% PURE OFFLINE OR CLOUD-ONLY TOGGLE: Click '100% OFFLINE' inside the Local AI window (writes 'ollama:qwen3-vl:8b-instruct' to Keychain) for zero cloud usage, or click 'CLOUD ONLY (UNLINK)' anytime if you switch to a paid cloud key."
                                 ]
                             )
                             guideSection(
-                                title: "HOW DIFFERENT API KEYS WORK IN TANDEM (UNIVERSAL HARNESS)",
+                                title: "AES-256 KEYCHAIN SECURITY & OTHER CLOUD KEYS (OPENAI, CLAUDE, GROK)",
                                 accent: HackerTheme.electricCyan,
                                 bullets: [
-                                    "GOOGLE GEMINI KEY ('AIza...' — Recommended Flagship Experience): Unlocks real-time full-duplex Always-Listening Voice ('gemini-4-live'), 1-FPS live vision streaming, 8 HD AI Voices, and visual multi-step planning ('gemini-4-hydrogen' on Free Tier or 'gemini-4-carbon' on Paid Tier).",
-                                    "OPENAI ('sk-...'), ANTHROPIC CLAUDE ('sk-ant-...'), XAI GROK ('xai-...'), OR OPENROUTER ('sk-or-...'): Tandem's OS harness automatically switches the top bar to 'LIVE: CONSOLE (<PROVIDER> KEY) • NAV: <provider>:<model> • VOICE: MACOS SYSTEM TTS'. Type commands in TANDEM> (or ⌘⇧Space) to drive your Mac with that model and hear replies via macOS TTS.",
-                                    "100% FREE LOCAL APPLE SILICON M4 ('ollama:qwen2.5vl:7b'): Paste 'ollama:<model_name>' as your key to run planning & desktop control 100% locally on your Mac Mini M4 via Ollama with zero cloud API cost."
+                                    "AES-256 KEYCHAIN VAULT: Clicking SAVE KEY encrypts your key inside your macOS Login Keychain ('dev.openskydive.tandem') and scrubs plaintext keys from config files.",
+                                    "PAID GEMINI KEY ('AIza...'): Unlocks frontier 'gemini-4-carbon' & 'gemini-4-neon' cloud planners with high rate limits alongside live voice.",
+                                    "OPENAI ('sk-...'), ANTHROPIC CLAUDE ('sk-ant-...'), XAI GROK ('xai-...'), OR OPENROUTER ('sk-or-...'): Tandem switches the top bar to 'LIVE: CONSOLE (<PROVIDER> KEY) • NAV: <provider>:<model> • VOICE: MACOS SYSTEM TTS'."
                                 ]
                             )
                         } else if selectedTab == 3 {

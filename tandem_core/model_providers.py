@@ -58,8 +58,11 @@ SUPPORTED_PROVIDERS: dict[str, dict[str, str]] = {
 
 def discover_local_ollama_vision_model(timeout: float = 0.35) -> str:
     """Auto-discovers the best installed local Apple Silicon Ollama vision/GUI model on `127.0.0.1:11434`
-    (preferring `qwen3-vl:8b-instruct` > `qwen3-vl` > `qwen2.5vl` > `gemma3` > `llama3.2-vision`)."""
+    (preferring `qwen3-vl:8b-instruct` > `qwen3-vl` > `qwen2.5vl` > `gemma3` > `llama3.2-vision`).
+    Setting `TANDEM_OLLAMA_MODEL=off` cleanly disables local Hybrid failover (Cloud-Only mode)."""
     explicit = os.environ.get("TANDEM_OLLAMA_MODEL", "").strip()
+    if explicit.lower() in {"off", "none", "disabled", "false", "0"}:
+        return ""
     if explicit and explicit.lower() != "auto":
         return explicit
     tags_url = os.environ.get("TANDEM_OLLAMA_TAGS_URL", "http://127.0.0.1:11434/api/tags").strip()

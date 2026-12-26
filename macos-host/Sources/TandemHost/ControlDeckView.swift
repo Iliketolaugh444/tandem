@@ -12,6 +12,8 @@ struct ControlDeckView: View {
     @State private var showSkillsSheet: Bool = false
     @State private var showMCPSheet: Bool = false
     @State private var showBrainSheet: Bool = false
+    @State private var showLocalAISheet: Bool = false
+    @State private var localOllamaModelLabel: String = ""
     @State private var savedSkillsCount: Int = 0
     @State private var pendingSkillsApprovalCount: Int = 0
 
@@ -39,6 +41,7 @@ struct ControlDeckView: View {
         .onAppear {
             loadSavedKeyIndicator()
             refreshSkillsBadgeCount()
+            Task { await refreshLocalOllamaBadge() }
             _ = ScreenCaptureEngine.shared.checkPermission(promptIfNeeded: false)
             _ = AccessibilityMapper.shared.checkPermission(prompt: false)
             withAnimation(.easeInOut(duration: 2.1).repeatForever(autoreverses: true)) {
@@ -48,8 +51,17 @@ struct ControlDeckView: View {
         .onChange(of: state.logRevision) { _, _ in
             refreshSkillsBadgeCount()
         }
+        .onChange(of: state.activeNavigatorModel) { _, _ in
+            Task { await refreshLocalOllamaBadge() }
+        }
         .sheet(isPresented: $showReadMeSheet) {
             ReadMeGuideSheetView(isPresented: $showReadMeSheet)
+        }
+        .sheet(isPresented: $showLocalAISheet, onDismiss: { Task { await refreshLocalOllamaBadge() } }) {
+            LocalAIHybridSheetView(state: state, isPresented: $showLocalAISheet) {
+                loadSavedKeyIndicator()
+                Task { await refreshLocalOllamaBadge() }
+            }
         }
         .sheet(isPresented: $showSkillsSheet, onDismiss: { refreshSkillsBadgeCount() }) {
             SkillsVaultSheetView(state: state, isPresented: $showSkillsSheet) { cmd in
@@ -401,6 +413,34 @@ struct ControlDeckView: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .layoutPriority(3)
 
+                // 1-Click Local Apple Silicon AI & $0 Hybrid Co-Brain Setup Button
+                Button {
+                    showLocalAISheet = true
+                } label: {
+                    let hasLocal = !localOllamaModelLabel.isEmpty
+                    let shortLabel = localOllamaModelLabel.replacingOccurrences(of: "-instruct", with: "")
+                    HStack(spacing: 5) {
+                        Image(systemName: hasLocal ? "cpu.fill" : "bolt.shield.fill")
+                        Text(hasLocal ? "LOCAL AI: \(shortLabel)" : "FREE LOCAL AI ($0 HYBRID)")
+                            .font(.system(size: 10.5, weight: .black, design: .monospaced))
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill((hasLocal ? HackerTheme.electricCyan : HackerTheme.cyberViolet).opacity(0.22))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .strokeBorder(hasLocal ? HackerTheme.electricCyan : HackerTheme.cyberViolet, lineWidth: 1.2)
+                    )
+                    .foregroundStyle(hasLocal ? HackerTheme.electricCyan : HackerTheme.textPrimary)
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(2)
+                .help("1-Click Setup for $0 Hybrid Mode (Free Gemini Voice + Local Apple Silicon Vision Brain) or 100% Offline Local Ollama")
+
                 if state.apiKeyConfigured {
                     Button {
                         clearAPIKeyFromVault()
@@ -418,6 +458,23 @@ struct ControlDeckView: View {
                     .layoutPriority(2)
                     .help("Remove GEMINI_API_KEY from macOS Keychain")
                 }
+            }
+
+            // Helpful 1-line Hybrid Status / Discovery Hint directly under the API Key bar
+            HStack(spacing: 6) {
+                Image(systemName: localOllamaModelLabel.isEmpty ? "sparkles" : "checkmark.seal.fill")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(localOllamaModelLabel.isEmpty ? HackerTheme.cyberViolet : HackerTheme.electricCyan)
+                Text(
+                    localOllamaModelLabel.isEmpty
+                        ? "Using a Free-Tier Gemini key (429 rate limits) or have no paid key? Click 'FREE LOCAL AI ($0 HYBRID)' above for 1-click local Apple Silicon AI setup!"
+                        : (state.activeKeyProvider == "LOCAL OLLAMA"
+                            ? "100% Offline Local Apple Silicon Mode active (\(localOllamaModelLabel)) — zero cloud tokens used."
+                            : "$0 Hybrid Co-Brain active: Cloud Voice + Local Apple Silicon GPU (\(localOllamaModelLabel)) automatic 429 failover!")
+                )
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(localOllamaModelLabel.isEmpty ? HackerTheme.textSecondary : HackerTheme.electricCyan)
+                .lineLimit(1)
             }
         }
         .hackerCard(
@@ -1038,6 +1095,12 @@ struct ControlDeckView: View {
         let loaded = SkillsFileStore.loadSkills()
         savedSkillsCount = loaded.count
         pendingSkillsApprovalCount = loaded.filter { !$0.approved }.count
+    }
+
+    @MainActor
+    private func refreshLocalOllamaBadge() async {
+        let snap = await LocalOllamaManager.probeStatus()
+        localOllamaModelLabel = snap.daemonRunning ? snap.activeVisionModel : ""
     }
 
     private func loadSavedKeyIndicator() {

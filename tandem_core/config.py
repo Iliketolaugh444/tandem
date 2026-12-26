@@ -105,14 +105,15 @@ def _migrate_plaintext_env_key_if_needed() -> None:
 
 
 def load_all_env_files() -> None:
-    """Migrates any legacy plaintext API key to macOS Keychain, then loads non-secret settings from `.env`."""
+    """Migrates any legacy plaintext API key to macOS Keychain, then loads non-secret settings from `.env`
+    (preferring user GUI settings in `~/.tandem/.env` over repo defaults)."""
     _migrate_plaintext_env_key_if_needed()
-    repo_env = REPO_ROOT / ".env"
     vault_env = USER_TANDEM_DIR / ".env"
-    if repo_env.exists():
-        load_dotenv(repo_env, override=False)
+    repo_env = REPO_ROOT / ".env"
     if vault_env.exists():
         load_dotenv(vault_env, override=False)
+    if repo_env.exists():
+        load_dotenv(repo_env, override=False)
 
 
 @dataclass
