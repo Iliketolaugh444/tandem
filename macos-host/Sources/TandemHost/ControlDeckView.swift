@@ -299,6 +299,7 @@ struct ControlDeckView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: 7).fill(HackerTheme.obsidian))
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     // MARK: - 2A. Dedicated Responsive API Keychain Vault Bar (`SAVE KEY` Never Disappears at Any Window Size!)
