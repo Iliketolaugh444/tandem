@@ -1,15 +1,19 @@
-# TANDEM v1.0 // Hands-Free Neural macOS Co-Pilot & Creative Studio Agent
+# TANDEM v1.0 // Free Open-Source macOS Alternative to OpenAI Skydive
 
-> **Open-source, Bring-Your-Own-Key (Multi-Provider Harness), zero-idle-burn, 100% hands-free real-time voice, live-screen vision, and human-level computer-use co-pilot for macOS (Apple Silicon).**
+> **Talk to your Mac out loud while AI sees your live screen and drives your apps, browsers, and creative tools 100% hands-free — Bring-Your-Own-Key, zero idle token burn (`0 tokens/min` when quiet), built natively for Apple Silicon.**
 
 [![Platform](https://img.shields.io/badge/macOS-14%2B%20(Apple%20Silicon%20M1--M4)-00FF9D?style=flat-square)](#1-quick-install--setup-macos-14--apple-silicon)
 [![License: MIT](https://img.shields.io/badge/License-MIT-9D4EDD?style=flat-square)](LICENSE)
 [![Feedback Welcome](https://img.shields.io/badge/Feedback%20%26%20Ideas-Welcome!-00E5FF?style=flat-square)](https://github.com/Iliketolaugh444/tandem/issues)
+[![Support on X @mlfa69](https://img.shields.io/badge/%E2%98%95%20Buy%20Me%20a%20Coffee%20(X%20Money)-%40mlfa69-FFAD1F?style=flat-square)](SUPPORTME.md)
 
-**Tandem** turns your Mac into an always-ready, zero-focus-stealing or full-takeover AI co-pilot you can talk to naturally while it sees your live display and operates browsers, creative suites, 3D tools, and desktop apps like a human power-user — **without `$100–$500/month` subscription walls and burning `0 tokens/min` whenever you aren't speaking.**
+**Tandem** is a free, open-source head-to-head macOS challenger to **OpenAI Skydive / Sky**. It turns your Mac into an always-ready, zero-focus-stealing (`Split Control`) or full-cursor (`Full Takeover`) AI co-pilot you can speak with naturally while it sees your live display and operates web browsers, creative apps, 3D tools (like Blender), and local Obsidian vaults like a human power-user — **without `$100–$500/month` subscription walls.**
 
+> **☕ Enjoying Tandem? Support the Build!**
+> Tandem is 100% free and open-source. If it saves you time or inspires your workflow, you can buy me a coffee / send a tip via **X Money** on X at **[@mlfa69](https://x.com/mlfa69)** — or read **[SUPPORTME.md](SUPPORTME.md)**!
+>
 > **💬 Feedback, Bug Reports & Wild Ideas Wanted!**
-> Tandem is actively evolving and we want your real-world feedback, bug reports, custom app MCP ideas, and feature suggestions! Open an issue anytime at **[github.com/Iliketolaugh444/tandem/issues](https://github.com/Iliketolaugh444/tandem/issues)**. *(Once installed, you can also click the **`📖 READ ME`** button in the top-right corner of `Tandem.app` for the built-in interactive 5-tab guide.)*
+> Open an issue anytime at **[github.com/Iliketolaugh444/tandem/issues](https://github.com/Iliketolaugh444/tandem/issues)**. *(Once installed, click the **`📖 READ ME`** button in the top-right corner of `Tandem.app` for the built-in 5-tab operator guide.)*
 
 ---
 
